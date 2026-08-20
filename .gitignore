@@ -1,0 +1,17 @@
+# Secrets - never commit. .env holds the OpenAI key and DB password.
+.env
+*.env
+!.env.example
+
+# Local runtime
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+logs/
+exports/
+.retired/
+
+# OS
+.DS_Store
+Thumbs.db

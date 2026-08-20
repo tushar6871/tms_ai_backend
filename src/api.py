@@ -1,0 +1,458 @@
+"""Flask HTTP API for the TMS agent.
+
+Endpoints
+---------
+GET  /health             -> liveness probe
+POST /tmschat            -> run a single query through the agent
+POST /tmschat/authorize  -> validate company_id for the caller
+POST /tmschat/reset      -> clear the caller's own session memory
+
+Request body (POST /tmschat)
+    { "query": "...", "company_id": 10, "session_id": "optional-uuid" }
+
+Caller context comes from headers set by the TMS frontend:
+    X-User-Id    (required when ENABLE_COMPANY_CHAT_AUTH=true)
+    X-User-Role  (advisory ONLY - the role is re-read from the database)
+
+Conversation memory lives in Redis when REDIS_URL is set, otherwise in-process.
+Only the Redis backend is safe with more than one gunicorn worker.
+
+SECURITY NOTE
+-------------
+There is deliberately no authentication on this API yet: `X-User-Id` is taken at
+face value, so anyone who can reach the port can act as any user. Keep it on a
+private network, behind the TMS backend. What IS enforced:
+
+  * the role always comes from the database, so a caller cannot claim privilege,
+    and an unknown user id resolves to an empty scope rather than to admin;
+  * conversation memory is keyed to the caller's user id, so one caller cannot
+    read or clear another's history by guessing a session id;
+  * per-caller rate limiting, a request size cap, and generic error bodies.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import uuid
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+from collections import defaultdict, deque
+from threading import Lock
+from typing import Deque, Dict, NamedTuple, Union
+
+from flask import Flask, Response, g, jsonify, request
+from flask_cors import CORS
+
+from company_auth import UNAUTHORIZED_MESSAGE, validate_company_chat_access
+from config import get_settings
+from greeting import GREETING_WORDS, HELP_WORDS, greeting_message, help_message
+from logging_setup import get_logger
+from main import run_query
+from sessions import build_session_store
+
+_LOG = get_logger("api")
+
+
+def _int_env(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(int(os.getenv(name, str(default))), hi))
+    except ValueError:
+        return default
+
+
+SESSIONS = build_session_store(
+    max_turns=_int_env("TMS_SESSION_MAX_TURNS", 15, 1, 100),
+    max_sessions=_int_env("TMS_MAX_SESSIONS", 1000, 10, 100_000),
+    ttl_sec=_int_env("TMS_SESSION_TTL_SEC", 3600, 60, 86_400),
+    redis_url=get_settings().redis_url,
+)
+
+# Running several workers over an in-process store splits one conversation across
+# them, so history appears and disappears depending on which worker answers.
+_WORKERS = _int_env("WEB_CONCURRENCY", 1, 1, 64)
+if _WORKERS > 1 and not getattr(SESSIONS, "shared_across_workers", False):
+    _LOG.error(
+        "WEB_CONCURRENCY=%d with an in-process session store: conversation history "
+        "WILL be inconsistent across workers. Set REDIS_URL, or run a single worker "
+        "and scale with GUNICORN_THREADS instead.", _WORKERS,
+    )
+
+# The agent cannot use a multi-megabyte question anyway, and an uncapped body is
+# free memory pressure.
+MAX_CONTENT_LENGTH = _int_env("TMS_MAX_REQUEST_BYTES", 64 * 1024, 1024, 10 * 1024 * 1024)
+MAX_QUERY_CHARS = _int_env("TMS_MAX_QUERY_CHARS", 8000, 100, 100_000)
+
+# Per-caller rate limit. Client bursts turn into upstream OpenAI 429s, so shed early.
+RATE_LIMIT_REQUESTS = _int_env("TMS_RATE_LIMIT_REQUESTS", 20, 1, 10_000)
+RATE_LIMIT_WINDOW_SEC = _int_env("TMS_RATE_LIMIT_WINDOW_SEC", 60, 1, 3600)
+
+_RATE: Dict[str, Deque[float]] = defaultdict(deque)
+_RATE_LOCK = Lock()
+
+
+class ResolvedUser(NamedTuple):
+    user_id: int
+    role: str
+
+
+def _rate_limited(key: str) -> bool:
+    now = time.monotonic()
+    with _RATE_LOCK:
+        bucket = _RATE[key]
+        while bucket and now - bucket[0] > RATE_LIMIT_WINDOW_SEC:
+            bucket.popleft()
+        if len(bucket) >= RATE_LIMIT_REQUESTS:
+            return True
+        bucket.append(now)
+        if len(_RATE) > 10_000:  # keep the map from growing without bound
+            for k in [k for k, v in _RATE.items() if not v][:5000]:
+                _RATE.pop(k, None)
+        return False
+
+
+def _parse_company_id(payload: dict) -> int | None:
+    raw = payload.get("company_id")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _lookup_user_role(user_id: int) -> str:
+    """Role from the database, or "" when unknown.
+
+    Never defaults to a privileged role: this used to return "admin" on a DB miss
+    or error, which combined with the old UNRESTRICTED_ROLES to grant a
+    nonexistent user unrestricted access to every tenant.
+    """
+    try:
+        from db import run_query
+
+        rows = run_query(
+            "SELECT role FROM users WHERE id=%s AND active=1 LIMIT 1",
+            (user_id,),
+        )
+        if rows and rows[0].get("role"):
+            return str(rows[0]["role"]).strip().lower()
+    except Exception as exc:
+        _LOG.warning("role lookup failed for user_id=%s: %s", user_id, exc)
+    return ""
+
+
+def _resolve_request_user() -> Union[ResolvedUser, tuple]:
+    """Read the caller from headers. The role always comes from the database."""
+    raw_user_id = request.headers.get("X-User-Id")
+
+    if raw_user_id is not None and str(raw_user_id).strip():
+        try:
+            user_id = int(raw_user_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "invalid_user_id",
+                            "message": "X-User-Id must be an integer"}), 400
+        # X-User-Role is accepted for logging only. Authorization and scope both
+        # re-resolve the role from the database (scope.resolve_scope and
+        # company_auth.validate_company_chat_access).
+        return ResolvedUser(user_id, _lookup_user_role(user_id))
+
+    if get_settings().enable_company_chat_auth:
+        return jsonify({"error": "authentication_required",
+                        "message": "X-User-Id header is required"}), 401
+
+    return ResolvedUser(1, _lookup_user_role(1))
+
+
+def _company_auth_response(user_id: int, company_id: int | None, user_role: str | None = None):
+    authorized, message = validate_company_chat_access(user_id, company_id, user_role)
+    if authorized:
+        return None
+    return jsonify({"authorized": False,
+                    "answer": message or UNAUTHORIZED_MESSAGE,
+                    "error": "company_auth_denied"}), 403
+
+
+def _cors_origins():
+    raw = os.getenv("TMS_CORS_ORIGINS", "").strip()
+    if not raw or raw == "*":
+        return "*"
+    return [o.strip() for o in raw.split(",") if o.strip()]
+
+
+# --------------------------------------------------------------------------- #
+# Flask app
+# --------------------------------------------------------------------------- #
+def create_app() -> Flask:
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
+
+    origins = _cors_origins()
+    if origins == "*":
+        _LOG.warning(
+            "CORS is open to all origins; set TMS_CORS_ORIGINS to a comma-separated "
+            "allow-list before exposing this service"
+        )
+    CORS(app, resources={r"/*": {"origins": origins}})
+
+    @app.before_request
+    def _assign_request_id():
+        g.request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex[:12]
+
+    @app.after_request
+    def _echo_request_id(resp):
+        rid = getattr(g, "request_id", None)
+        if rid:
+            resp.headers["X-Request-Id"] = rid
+        return resp
+
+    @app.get("/health")
+    def health():
+        return jsonify({"ok": True, "service": "tms-agent-api",
+                        "sessions": SESSIONS.stats()})
+
+    @app.post("/tmschat")
+    def chat():
+        rid = getattr(g, "request_id", "-")
+        payload = request.get_json(silent=True) or {}
+        query = str(payload.get("query") or payload.get("message") or "").strip()
+        if not query:
+            return jsonify({"error": "'query' is required", "request_id": rid}), 400
+        if len(query) > MAX_QUERY_CHARS:
+            return jsonify({
+                "error": "query_too_long",
+                "message": f"Question exceeds {MAX_QUERY_CHARS} characters.",
+                "request_id": rid,
+            }), 413
+
+        user_ctx = _resolve_request_user()
+        if not isinstance(user_ctx, ResolvedUser):
+            return user_ctx
+        user_id, user_role = user_ctx.user_id, user_ctx.role
+
+        if _rate_limited(f"user:{user_id}"):
+            _LOG.warning("rate limited rid=%s user_id=%s", rid, user_id)
+            return jsonify({
+                "error": "rate_limited",
+                "answer": "You are sending requests faster than this service can "
+                          "answer them. Please wait a few seconds and try again.",
+                "retry_after_sec": RATE_LIMIT_WINDOW_SEC,
+                "request_id": rid,
+            }), 429
+
+        session_id = str(payload.get("session_id") or "").strip()[:200]
+        company_id = _parse_company_id(payload)
+
+        denied = _company_auth_response(user_id, company_id, user_role)
+        if denied is not None:
+            return denied
+
+        if query.lower() in HELP_WORDS:
+            return jsonify({"answer": help_message(), "intent": "help",
+                            "confidence": 1.0, "tool_calls": [],
+                            "session_id": session_id or None, "request_id": rid})
+
+        if query.lower() in GREETING_WORDS:
+            _LOG.info("chat rid=%s user_id=%s role=%s intent=greeting", rid, user_id, user_role)
+            return jsonify({"answer": greeting_message(), "intent": "greeting",
+                            "confidence": 1.0, "tool_calls": [],
+                            "session_id": session_id or None, "request_id": rid})
+
+        # History is fetched for THIS user only; a session id alone grants nothing.
+        history = SESSIONS.history(user_id, session_id)
+
+        start = time.perf_counter()
+        try:
+            result = run_query(query, user_id=user_id, user_role=user_role, history=history)
+        except Exception as exc:
+            _LOG.exception("chat failed rid=%s user_id=%s err=%s", rid, user_id, exc)
+            # Deliberately generic: exception text can carry SQL and connection detail.
+            return jsonify({
+                "error": "agent_failure",
+                "message": "The assistant could not process that request. Please "
+                           "retry; if it persists, quote the request id.",
+                "request_id": rid,
+            }), 500
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+        final_answer = result.get("final_answer") or "No response generated."
+        SESSIONS.append(user_id, session_id, query, final_answer)
+
+        _LOG.info(
+            "chat rid=%s user_id=%s role=%s session=%s intent=%s tools=%d ms=%.0f",
+            rid, user_id, user_role, session_id or "-", result.get("intent"),
+            len(result.get("tool_calls") or []), elapsed_ms,
+        )
+        return jsonify({
+            "answer": final_answer,
+            "intent": result.get("intent"),
+            "filters": result.get("filters") or {},
+            "confidence": result.get("confidence"),
+            "tool_calls": result.get("tool_calls") or [],
+            "errors": result.get("errors") or [],
+            "elapsed_ms": round(elapsed_ms, 1),
+            "session_id": session_id or None,
+            "request_id": rid,
+        })
+
+    @app.post("/tmschat/stream")
+    def chat_stream():
+        """Server-Sent Events: progress while the agent works, then the answer.
+
+        Only PROGRESS is streamed. The answer is withheld until grounding has
+        passed, because an answer that fails verification must be replaced, and a
+        token already rendered on screen cannot be taken back.
+
+        Event stream:
+            event: status  data: {"stage": "...", "label": "..."}
+            event: answer  data: {"answer": "...", "tool_calls": [...], ...}
+            event: error   data: {"message": "..."}
+            event: done    data: {}
+        """
+        rid = getattr(g, "request_id", "-")
+        payload = request.get_json(silent=True) or {}
+        query = str(payload.get("query") or payload.get("message") or "").strip()
+        if not query:
+            return jsonify({"error": "'query' is required", "request_id": rid}), 400
+        if len(query) > MAX_QUERY_CHARS:
+            return jsonify({"error": "query_too_long", "request_id": rid}), 413
+
+        user_ctx = _resolve_request_user()
+        if not isinstance(user_ctx, ResolvedUser):
+            return user_ctx
+        user_id, user_role = user_ctx.user_id, user_ctx.role
+
+        if _rate_limited(f"user:{user_id}"):
+            return jsonify({"error": "rate_limited",
+                            "retry_after_sec": RATE_LIMIT_WINDOW_SEC,
+                            "request_id": rid}), 429
+
+        session_id = str(payload.get("session_id") or "").strip()[:200]
+        denied = _company_auth_response(user_id, _parse_company_id(payload), user_role)
+        if denied is not None:
+            return denied
+
+        # Everything below runs after the request context closes, so capture the
+        # values now rather than touching `request`/`g` inside the generator.
+        history = SESSIONS.history(user_id, session_id)
+        started = time.perf_counter()
+
+        def _sse(event: str, data: dict) -> str:
+            return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+        def generate():
+            if query.lower() in HELP_WORDS:
+                yield _sse("answer", {"answer": help_message(), "intent": "help",
+                                      "confidence": 1.0, "tool_calls": []})
+                yield _sse("done", {"request_id": rid})
+                return
+            if query.lower() in GREETING_WORDS:
+                yield _sse("answer", {"answer": greeting_message(), "intent": "greeting",
+                                      "confidence": 1.0, "tool_calls": []})
+                yield _sse("done", {"request_id": rid})
+                return
+
+            from agents.agent import run_agent_events
+
+            final_answer = None
+            try:
+                for event, data in run_agent_events(query, user_id=user_id,
+                                                    user_role=user_role, history=history):
+                    if event == "answer":
+                        final_answer = data.get("answer")
+                    data.setdefault("request_id", rid)
+                    yield _sse(event, data)
+            except Exception as exc:
+                _LOG.exception("stream failed rid=%s user_id=%s err=%s", rid, user_id, exc)
+                yield _sse("error", {"message": "The assistant could not process that "
+                                                "request.", "request_id": rid})
+
+            if final_answer:
+                SESSIONS.append(user_id, session_id, query, final_answer)
+
+            elapsed = (time.perf_counter() - started) * 1000.0
+            _LOG.info("stream rid=%s user_id=%s session=%s ms=%.0f",
+                      rid, user_id, session_id or "-", elapsed)
+            yield _sse("done", {"request_id": rid, "elapsed_ms": round(elapsed, 1),
+                                "session_id": session_id or None})
+
+        return Response(
+            generate(),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",   # stop nginx buffering the stream
+                "Connection": "keep-alive",
+            },
+        )
+
+    @app.post("/tmschat/authorize")
+    def chat_authorize():
+        payload = request.get_json(silent=True) or {}
+        user_ctx = _resolve_request_user()
+        if not isinstance(user_ctx, ResolvedUser):
+            return user_ctx
+        denied = _company_auth_response(user_ctx.user_id, _parse_company_id(payload),
+                                        user_ctx.role)
+        if denied is not None:
+            return denied
+        return jsonify({"authorized": True, "request_id": getattr(g, "request_id", "-")})
+
+    @app.post("/tmschat/reset")
+    def chat_reset():
+        payload = request.get_json(silent=True) or {}
+        session_id = str(payload.get("session_id") or "").strip()[:200]
+        if not session_id:
+            return jsonify({"error": "'session_id' is required"}), 400
+
+        # Identity is required so a caller can only clear their OWN session.
+        if request.headers.get("X-User-Id") is None:
+            return jsonify({"error": "authentication_required",
+                            "message": "X-User-Id header is required"}), 401
+        user_ctx = _resolve_request_user()
+        if not isinstance(user_ctx, ResolvedUser):
+            return user_ctx
+
+        existed = SESSIONS.reset(user_ctx.user_id, session_id)
+        return jsonify({"ok": True, "session_id": session_id, "cleared": existed,
+                        "request_id": getattr(g, "request_id", "-")})
+
+    @app.errorhandler(404)
+    def _not_found(_e):
+        return jsonify({"error": "not_found"}), 404
+
+    @app.errorhandler(405)
+    def _method_not_allowed(_e):
+        return jsonify({"error": "method_not_allowed"}), 405
+
+    @app.errorhandler(413)
+    def _too_large(_e):
+        return jsonify({"error": "request_too_large",
+                        "max_bytes": MAX_CONTENT_LENGTH}), 413
+
+    @app.errorhandler(500)
+    def _server_error(_e):
+        return jsonify({"error": "internal_error"}), 500
+
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    host = os.environ.get("TMS_API_HOST", "0.0.0.0")
+    try:
+        port = int(os.environ.get("TMS_API_PORT", "5001"))
+    except ValueError:
+        port = 5001
+    debug = os.environ.get("TMS_API_DEBUG", "0") == "1"
+
+    _LOG.info("starting tms-agent api host=%s port=%s debug=%s", host, port, debug)
+    app.run(host=host, port=port, debug=debug, use_reloader=False)
