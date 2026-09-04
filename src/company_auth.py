@@ -95,7 +95,19 @@ def validate_company_chat_access(
                   user_id, user_role, requested)
         return True, None
 
-    user_companies = get_user_company_ids(user_id)
+    try:
+        user_companies = get_user_company_ids(user_id)
+    except Exception as exc:
+        # Fail closed, but say what actually happened. This used to propagate and
+        # crash the CLI with a raw traceback; reporting it as "not authorized"
+        # would be equally wrong - the user's access is unknown, not denied.
+        _LOG.error("company auth could not be checked for user_id=%s: %s", user_id, exc)
+        return False, (
+            "I cannot verify your access right now because the database is "
+            "unreachable. This is not a permissions problem - please try again "
+            "once the database is back."
+        )
+
     if not user_companies or requested not in user_companies:
         _LOG.warning(
             "company auth denied user_id=%s requested=%s user_companies=%s",

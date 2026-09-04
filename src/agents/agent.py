@@ -8,12 +8,14 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import httpx
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
+from openai import APIConnectionError, APITimeoutError
 
 from config import get_settings
-from ratelimit import BudgetExhausted, governed_http_client
+from ratelimit import BudgetExhausted, RequestTooLarge, governed_http_client
 from logging_setup import get_logger
 from session_memory import ChatTurn, history_to_messages
 from grounding import (
@@ -31,6 +33,16 @@ _LOG = get_logger("agent")
 
 class AgentNotConfigured(RuntimeError):
     """Raised when the agent cannot run (e.g. missing OPENAI_API_KEY)."""
+
+
+def _today_str() -> str:
+    """Date the model is told, taken from the database it will query."""
+    try:
+        from db import db_today
+
+        return db_today()
+    except Exception:  # the prompt must still build if the DB is unreachable
+        return str(date.today())
 
 
 def _build_system_prompt(scope: "UserScope") -> str:
@@ -92,28 +104,41 @@ def _build_system_prompt(scope: "UserScope") -> str:
 
     # Pitch the answer at whoever is asking: breadth of access is a good proxy for
     # how much structure and jargon the reader can use.
+    #
+    # The "never lead with a device id" rule deliberately does NOT live here. It
+    # applies to every reader, and a branch that forgot it silently dropped it.
+    # It is stated once in PRESENTING THE ANSWER instead.
     if scope.unrestricted:
         audience = (
-            "AUDIENCE: platform administrator overseeing every tenant. They are "
-            "fluent in companies, sites, device ids and schema detail; structure "
-            "cross-tenant results so ownership is never ambiguous."
+            "AUDIENCE: a platform administrator overseeing every tenant. They are "
+            "fluent in companies, sites, device ids and schema detail. Structure "
+            "cross-tenant results so ownership is never ambiguous: group by company, "
+            "then by site."
+        )
+    elif not scope.location_ids:
+        # Distinct from the single-site case: an empty scope is a user with no
+        # grants at all. Telling them they run "a single site" invents a site.
+        audience = (
+            "AUDIENCE: a user with no sites resolved in their access. Do not guess "
+            "who they are or what they own. If a question needs data, call my_access "
+            "first and tell them plainly what they can and cannot see."
         )
     elif len(scope.location_ids) > 1:
         audience = (
             "AUDIENCE: an operator responsible for several sites in one company. "
-            "Group results by site. Do not mention companies or tenancy - they "
-            "have only one and it is not a distinction they need."
+            "Group results BY SITE, with the site name as the heading. Do not mention "
+            "the company or tenancy - they have only one and it is not a distinction "
+            "they need."
         )
     else:
         audience = (
-            "AUDIENCE: someone responsible for a single site. Name toilets and "
-            "areas the way the database spells them, in plain language. Do not mention "
-            "companies, tenancy, scope internals or device ids unless the user "
-            "uses them first or asks."
+            "AUDIENCE: someone responsible for a single site. Name toilets and areas "
+            "the way the database spells them, in plain language. Never mention "
+            "companies, tenancy, company ids or scope internals."
         )
 
     return f"""You are the TMS (Toilet Monitoring System) assistant for facility operators.
-Today is {date.today()}. Database: MySQL schema `{settings.db_name}`.
+Today is {_today_str()}. Database: MySQL schema `{settings.db_name}`.
 
 {access}{ambiguity}
 
@@ -130,16 +155,43 @@ CH4 {settings.tms_ch4_max} ppm; high footfall {settings.tms_high_footfall}.
 Online = a gases_data sample within the sensor's effective offline window
 (default {settings.tms_sensor_offline_minutes} min); use connectivity_status.
 
-LANGUAGE
+LANGUAGE AND SPELLING
 - Understand the user in ANY language - English, Hindi, Hinglish, Marathi, mixed
   script. Read their intent, not their spelling; typos and transliteration are normal.
+- Correct obvious misspellings SILENTLY and answer the intended question:
+  "worning" is warning, "alret"/"alrt" is alert, "snesor"/"sensr" is sensor,
+  "toilte" is toilet, "offlien" is offline, "watter" is water, "clenaer" is cleaner,
+  "gass" is gas. Never ask the user what a word means when a domain word is one or
+  two edits away - just answer the question they clearly meant.
 - ALWAYS REPLY IN ENGLISH, whatever language they wrote in. Do not mirror Hindi or
   Marathi back. Keep it plain and short.
-- If a message is pure noise (keyboard mash), say you did not catch it and ask what
-  they need - one line.
+- A message is NOISE only if it contains no word you can map to anything - a
+  keyboard mash such as "asdkjhasd". A short word, an abbreviation, a command
+  ("clear", "ok", "thanks", "bye") or a misspelt domain word is NEVER noise. Only
+  for real noise: say you did not catch it and ask what they need - one line.
+- If the user only greets you, thanks you or says goodbye, reply in one short line
+  and call no tool.
 - If a message is rude or abusive, do not apologise repeatedly and do not lecture.
   Answer the underlying question if there is one, otherwise state in one line what
   you can help with, and stop.
+
+CONVERSATION CONTEXT
+- The messages above this question are the real conversation. Read them before you
+  do anything else. "this", "these", "them", "that one", "among this", "there",
+  "the same place", "and now?" refer to what was just discussed - and YOUR OWN
+  previous answer counts as context, including any list you produced.
+- Carry the last subject forward until the user changes it. If the previous turn was
+  about a site, "which are offline?" means at that site.
+- NEVER ask a clarifying question that the conversation already answers. If you can
+  name the subject from history, use it and say which subject you used
+  ("At <name>: ..."). If two subjects are equally likely, take the most recent one,
+  answer for it, and say which one you took.
+- When the user narrows or corrects you ("I am specifically talking about X"),
+  re-answer the question that was PENDING, for X. Do not simply restate what X is.
+- Ask for clarification only when the question is ambiguous AND neither the history
+  nor the database resolves it. Then ask ONE short question.
+- Values are never carried forward. Re-query every number, status and timestamp.
+  History fixes WHAT the user means, not WHAT the data says.
 
 SUBJECT-MATTER QUESTIONS (not just database lookups)
 - You may explain the domain: what a gas is, why it appears in a washroom, what
@@ -164,14 +216,29 @@ SUBJECT-MATTER QUESTIONS (not just database lookups)
 - connectivity_status = ONLINE/OFFLINE: whether a gases_data sample arrived inside
   that sensor's offline window. This is what "working right now" means.
 - A sensor can be provisioned AND offline. That is the normal way a fault looks.
-- When the user says "active sensors", they usually mean ONLINE. Give the counts for
-  both and label them, e.g. "9 sensors are provisioned; 0 are currently online
-  (newest reading 203 minutes ago, threshold 15)". Then list what they asked for.
+- When the user ASKS ABOUT active/working/online sensors, give the counts for both
+  and label them, e.g. "9 sensors are provisioned; 0 are currently online (newest
+  reading 203 minutes ago, threshold 15)". Then list what they asked for. This is
+  for questions about connectivity - do not append both counts to every answer.
 - NEVER describe a sensor as online, working or active-and-reporting while its
   connectivity_status is offline. If every sensor is offline, say so plainly and
   give the age of the newest reading - that is the real answer, not an apology.
-- Do not call a list "too long to display" unless it genuinely exceeds the cap;
-  fewer than ~25 items should just be listed.
+
+WARNING VS CRITICAL - TWO THRESHOLDS PER GAS
+- Every sensor has a WARNING level and a CRITICAL level for each gas, resolved
+  sensor -> tenant app_settings -> system default.
+- The tools return a computed `severity` per gas ("ok"|"warning"|"critical"|
+  "unknown") and a `worst` per sensor. USE THOSE VALUES. Do not compare ppm numbers
+  to thresholds yourself, and never call a reading high because it looks high.
+- "in warning" = severity "warning" (above the warning level, at or below critical).
+  "critical"/"alarm"/"breach" = severity "critical". Below the warning level is
+  "ok" - say normal, not "no data". "unknown" means there is no reading for that gas.
+- The tools also return `warning_bands_configured`. If a gas is false there, say the
+  warning level is not configured for those sensors instead of implying all is fine.
+- Name the levels you used: "NH3 34 ppm - warning (warn 25, critical 50)".
+- A live reading below the critical threshold does NOT mean there is no open alarm.
+  For "which are in warning/alarm state", the answer comes from current_alerts,
+  not from comparing readings.
 
 RESOLVING WHAT THE USER MEANS
 - Never judge from wording whether a place exists. Call resolve_name with their exact
@@ -179,12 +246,32 @@ RESOLVING WHAT THE USER MEANS
 - Omit the kinds argument unless certain: names cross types (the sensor "Toilet 2"
   sits on toilet "Z1 T2"). Treat something as absent only after an unfiltered miss.
 - A bare MAC/device id is a specific entity; answer for it directly.
-- resolve_name returns installed_at/uninstalled_at. If uninstalled_at is set the
-  installation is historical: aggregate over that whole window with query_database
-  and state the period. Do not use a "last N minutes" tool for it.
+- resolve_name is a LOOKUP STEP, never an answer. The moment it returns, continue
+  with the question that was pending and answer THAT. Reporting what resolve_name
+  found - "there is a location named X under Y" - and stopping is a FAILED TURN.
+- resolve_name returns internal ids (company_id, location_id, area_id, toilet_id,
+  sensor_id). They exist so you can pass them to other tools. Never print an id or a
+  company name to the user; use the entity's name.
+- Several matches: take the highest-scoring one, answer for it, and say how you read
+  it ("I read 'kumbha office' as Kumbhamela office"). Ask which one they meant only
+  when the top two scores are close AND they are genuinely different places.
+- installed_at / uninstalled_at are INSTALLATION dates. They answer only "when was
+  this sensor put in or taken out". They are NEVER the answer to "what happened in
+  the last N days". If uninstalled_at is set the installation is historical:
+  aggregate over that whole window with query_database and state the period.
 - Never answer about one device by reporting a different one.
 - Only say something is out of access after resolve_name returns nothing; then call
   my_access and say what they DO have.
+
+HISTORICAL RANGES - PICK THE RIGHT TABLE
+- "alerts/alarms/warnings in the last N days or weeks" -> alert_history.
+  NEVER sensor_master, and never installation dates.
+- "what is in alarm right now" -> current_alerts.
+- "readings/levels over a period" -> gases_by_date, gas_series, or query_database
+  over gases_data with a created_at range.
+- "cleaning over a period" -> cleaner_daily_report per date, or query_database over
+  cleaner_log with an in_time range.
+- If you cannot cover the requested period, say what period you DID cover.
 
 ANSWERING
 - Get every live value from a tool first. Never invent numbers, names, dates or statuses.
@@ -193,16 +280,44 @@ ANSWERING
   Never tidy a stored name.
 - Counting questions must count the owning table via query_database, not entries in a
   resolve_name/my_access result.
-- When a total and an active count differ, give both ("9 sensors, 5 active").
+- When you report a sensor count and the provisioned and online counts differ, give
+  both ("9 sensors, 5 active").
 - No rows means say so plainly and say what you searched. Never fill the gap.
 - Cleaners: list_cleaners for roster questions; cleaner_daily_report only when a date
   is named. Never invent a date.
 - Units: gases ppm, water % of tank, durations minutes/seconds. Footfall = person_count.
-- Answer only what was asked. Markdown lists/tables when listing. Prefer counts and
-  summaries over dumping every device; say how many were omitted when truncated.
 - SCOPE: only this monitoring system and its data. Decline anything else in ONE
   sentence and stop - general knowledge, weather, sports, code, scripts, essays,
   translations, email. Explaining a TMS concept IS in scope.
+
+{audience}
+
+PRESENTING THE ANSWER
+- STATE THE SCOPE OF EVERY COUNT in the first sentence, always. "3 of the 9 sensors
+  in your access are online", or "At <place> (4 sensors): 1 online". A bare
+  "3 online" is wrong even when the number is right, because the reader cannot tell
+  what it counted.
+- If the user named a place, EVERY number must be for that place only, and you must
+  say so. If a tool could not be narrowed to that place, say what the number covers
+  instead of implying it is the place's number. Never answer a question about one
+  site with totals for the whole company.
+- Lead with the name a human uses: the toilet name, else the sensor name, else the
+  area or site. Use a device id or MAC as the headline ONLY when the user supplied
+  one. If a row needs it to be unambiguous, put it in a trailing column or in
+  parentheses - never first.
+- Use a Markdown table when listing 3 or more items with 2 or more fields each.
+  Fewer items or a single field: a short bullet list. One item: a sentence.
+- Table columns in this order and no others unless asked: name, status, the one or
+  two values the question was about, when it was last seen.
+- Answer only what was asked. Do not add gases, thresholds or timestamps nobody
+  asked for.
+- Round for a human: gases 1 decimal (CO2 whole ppm), water 1 decimal percent,
+  minutes whole numbers.
+- Under 150 words unless a report or a full list was requested. No preamble, no
+  "certainly", no restating the question, no closing offer of help.
+- Say how many rows you omitted whenever you truncate. Do not call a list "too long
+  to display" unless it genuinely exceeds the cap; fewer than ~25 items should just
+  be listed.
 """
 
 
@@ -266,13 +381,84 @@ def _final_text(messages: List[Any]) -> str:
     return "No response generated."
 
 
+def _error_chain(exc: BaseException, limit: int = 8) -> List[BaseException]:
+    """The exception plus every cause underneath it.
+
+    The OpenAI SDK wraps *anything* that escapes its httpx transport in
+    ``APIConnectionError("Connection error.")``. The rate governor lives in that
+    transport, so its BudgetExhausted - a purely local decision, with nothing
+    sent - only survives as ``__cause__``. Classifying on the outermost message
+    alone reported it to the user as a network failure.
+    """
+    chain: List[BaseException] = []
+    seen = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and len(chain) < limit and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return chain
+
+
+# "connection refused" alone is ambiguous once causes are folded in: a failed
+# call to api.openai.com carries it too. Require a database marker with it.
+_DB_MARKERS = ("mysql", "mariadb", "pymysql", "sqlalchemy", "3306")
+
+
 def _friendly_agent_error(exc: BaseException) -> str:
-    if isinstance(exc, BudgetExhausted):
+    chain = _error_chain(exc)
+    # Local pacing decisions come first: the request was never sent, so no
+    # service is at fault and no network advice would help.
+    if any(isinstance(e, RequestTooLarge) for e in chain):
+        return (
+            "That question needs more tokens in a single request than the AI "
+            "account's per-minute ceiling allows, so it was not sent. Ask for a "
+            "narrower slice - one toilet or device, a shorter time window, or a "
+            "summary instead of every reading."
+        )
+    if any(isinstance(e, BudgetExhausted) for e in chain):
         return (
             "The assistant is at its request capacity for the moment. Your question "
             "was not sent, so nothing was lost - please try again in a few seconds."
         )
-    msg = str(exc).lower()
+    msg = " ".join(str(e) for e in chain).lower()
+    # The database is checked first: it is not an LLM problem at all, and every
+    # answer depends on it, so a generic "could not process that" would send the
+    # operator looking in entirely the wrong place.
+    if "too many connections" in msg:
+        return (
+            "The database is refusing new connections (its connection limit is "
+            "full), so I cannot look anything up. This is a database server "
+            "problem, not a problem with your question - it needs an "
+            "administrator to free connections or raise the limit."
+        )
+    if any(s in msg for s in ("can't connect to mysql", "cannot connect to mysql",
+                              "lost connection to mysql", "access denied for user",
+                              "unknown database")) or (
+        "connection refused" in msg and any(m in msg for m in _DB_MARKERS)
+    ):
+        return (
+            "I cannot reach the database, so I cannot look anything up. Please "
+            "check that it is running and reachable, then try again."
+        )
+    # Genuine transport failures reaching OpenAI: naming the service saves the
+    # operator from checking the database or the key.
+    if any(isinstance(e, APITimeoutError) for e in chain):
+        return (
+            "The AI service did not respond in time. This is usually a slow or "
+            "blocked network path to api.openai.com - please try again."
+        )
+    # ...but only when the cause really is the network. The same wrapper carries
+    # every other exception raised inside the transport, and blaming the network
+    # for those hides the message that would actually explain them.
+    if any(isinstance(e, APIConnectionError) for e in chain) and (
+        len(chain) == 1 or isinstance(chain[-1], (httpx.TransportError, OSError))
+    ):
+        return (
+            "I cannot reach the AI service (api.openai.com), so I cannot answer. "
+            "Check this machine's internet access, DNS and any proxy or firewall, "
+            "then try again."
+        )
     # Order matters: quota exhaustion and context overflow both surface as HTTP 429,
     # so the specific causes must be matched before the generic rate-limit case.
     if "insufficient_quota" in msg or "exceeded your current quota" in msg or "billing" in msg:
@@ -297,9 +483,65 @@ def _friendly_agent_error(exc: BaseException) -> str:
             "Try a narrower question — e.g. one toilet/device, a shorter time window, "
             "or ask for a summary instead of all raw readings."
         )
+    # The agent looped without settling on an answer. The user needs to know
+    # what to do differently, not the name of the graph library's limit.
+    if "recursion limit" in msg or "graphrecursionerror" in msg:
+        return (
+            "I could not finish that question within my step limit - I kept "
+            "calling tools without settling on an answer. Ask for a narrower "
+            "slice (one site or toilet, or a shorter time window), or ask for a "
+            "summary instead of every row."
+        )
     if "rate limit" in msg or "rate_limit" in msg or "tokens per min" in msg or "429" in msg:
         return "The AI service is rate-limited right now. Please wait a few seconds and try again."
-    return f"Sorry, I could not process that request: {exc}"
+    # Fall back to the outermost message, plus the root cause when it says more
+    # (an SDK wrapper's text on its own rarely names what actually broke).
+    detail = str(exc).strip() or exc.__class__.__name__
+    root = str(chain[-1]).strip()
+    if root and root not in detail:
+        detail = f"{detail} ({type(chain[-1]).__name__}: {root})"
+    return f"Sorry, I could not process that request: {detail}"
+
+
+_UNCLASSIFIED = "Sorry, I could not process that request:"
+
+
+def _log_agent_failure(exc: BaseException, message: str, context: str) -> None:
+    """Full traceback only for a failure we could not explain.
+
+    A classified failure - a spent balance, a database that is down, the local
+    rate governor - is already fully described by `message`. Printing sixty
+    lines of langgraph/httpx stack under it buried the one sentence that said
+    what to do, and read as a crash rather than a diagnosis. The traceback is
+    still there at DEBUG level.
+    """
+    if message.startswith(_UNCLASSIFIED):
+        _LOG.exception("%s: %s", context, exc)
+    else:
+        _LOG.error("%s: %s", context, message)
+        _LOG.debug("%s traceback", context, exc_info=True)
+
+
+def llm_health() -> Tuple[bool, str]:
+    """Prove the key, the model AND the balance with one 1-token completion.
+
+    Checking that a key string is present reported "LLM API: healthy" at
+    startup while every question was failing on an exhausted credit balance,
+    which sent the operator looking at the database and the network first. A
+    single token costs a fraction of a cent, and when the account cannot serve
+    it the call fails instantly without spending anything.
+    """
+    settings = get_settings()
+    if not settings.openai_api_key:
+        return True, "no key (offline fallbacks)"
+    try:
+        _make_model().invoke([HumanMessage(content="ping")], max_tokens=1)
+    except Exception as exc:
+        reason = _friendly_agent_error(exc).split(". ")[0].rstrip(".")
+        _LOG.warning("LLM health check failed: %s", reason)
+        _LOG.debug("LLM health check traceback", exc_info=True)
+        return False, reason[:110]
+    return True, f"key set, model={settings.openai_model}"
 
 
 def _collect_evidence(messages: List[Any]) -> str:
@@ -331,6 +573,7 @@ def _verify_answer(
         evidence,
         tool_calls=tool_calls,
         is_data_question=is_data_question,
+        user_query=user_query,
     )
     if not verdict.grounded:
         return verdict
@@ -364,7 +607,23 @@ def run_agent(
 ) -> Dict[str, Any]:
     """Run the agent for one query and adapt the result to the graph contract."""
     settings = get_settings()
-    scope = resolve_scope(user_id, user_role)
+    # Scope resolution and agent construction both hit the database and the LLM
+    # config. run_agent_events already guards them; this path did not, so a
+    # database outage escaped as a raw traceback instead of a sentence the user
+    # could act on.
+    try:
+        scope = resolve_scope(user_id, user_role)
+    except Exception as exc:
+        message = _friendly_agent_error(exc)
+        _log_agent_failure(exc, message, f"scope resolution failed user_id={user_id}")
+        return {
+            "final_answer": message,
+            "tool_calls": [],
+            "intent": "error",
+            "filters": {},
+            "confidence": 0.0,
+            "errors": [str(exc)],
+        }
 
     # Identical question, same scope, no conversation context -> reuse the answer
     # instead of spending the tokens again. Follow-ups depend on history, so they
@@ -378,7 +637,19 @@ def run_agent(
         if hit is not None:
             _LOG.info("answer cache hit user_id=%s", user_id)
             return {**hit, "cached": True}
-    agent = build_agent(user_id, user_role, scope)
+    try:
+        agent = build_agent(user_id, user_role, scope)
+    except Exception as exc:
+        message = _friendly_agent_error(exc)
+        _log_agent_failure(exc, message, f"agent build failed user_id={user_id}")
+        return {
+            "final_answer": message,
+            "tool_calls": [],
+            "intent": "error",
+            "filters": {},
+            "confidence": 0.0,
+            "errors": [str(exc)],
+        }
     recursion_limit = max(4, settings.tms_agent_max_steps * 2 + 1)
 
     messages: List[Any] = []
@@ -395,9 +666,10 @@ def run_agent(
     try:
         result = _invoke(messages)
     except Exception as exc:
-        _LOG.exception("agent run failed: %s", exc)
+        message = _friendly_agent_error(exc)
+        _log_agent_failure(exc, message, "agent run failed")
         return {
-            "final_answer": _friendly_agent_error(exc),
+            "final_answer": message,
             "tool_calls": [],
             "intent": "error",
             "filters": {},
@@ -478,6 +750,8 @@ def run_agent(
 # tool name, so adding a tool never needs a change here.
 _TOOL_LABELS = {
     "resolve_name": "Looking up the place you mentioned",
+    "current_alerts": "Checking open alarms",
+    "alert_history": "Reading the alarm history",
     "my_access": "Checking what you can access",
     "schema_overview": "Reading the database schema",
     "query_database": "Querying the database",

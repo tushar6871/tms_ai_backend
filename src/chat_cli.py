@@ -10,7 +10,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from greeting import GREETING_WORDS, greeting_message
+from greeting import (bye_message, classify_smalltalk, greeting_message,
+                      help_message, thanks_message)
 from main import run_query
 from pretty_output import print_tms_response
 from session_memory import ChatTurn
@@ -68,15 +69,13 @@ def _run_health_checks() -> list[tuple[str, bool, str]]:
     except Exception as exc:
         checks.append(("Database", False, str(exc)[:60]))
 
-    # LLM API key (optional — agent has offline fallbacks).
+    # LLM API: a real 1-token call, not just "a key string is present". The
+    # latter reported healthy while every question failed on a spent balance.
     try:
-        from config import get_settings
+        from agents.agent import llm_health
 
-        s = get_settings()
-        if s.openai_api_key:
-            checks.append(("LLM API", True, f"key set, model={s.openai_model}"))
-        else:
-            checks.append(("LLM API", True, "no key (offline fallbacks)"))
+        ok, detail = llm_health()
+        checks.append(("LLM API", ok, detail))
     except Exception as exc:
         checks.append(("LLM API", False, str(exc)[:60]))
 
@@ -262,7 +261,9 @@ def run_chat(
         low = trimmed.lower()
         if low in {"exit", "quit", "/quit", "/exit"}:
             break
-        if low in {"/reset", "clear memory", "reset memory"}:
+        # "/reset" stays a CLI alias; every other spelling of "clear" is handled
+        # by classify_smalltalk below, so the CLI and the HTTP API agree.
+        if low == "/reset":
             memory.clear()
             _CONSOLE.print("[dim]Session memory cleared.[/]\n")
             continue
@@ -272,17 +273,30 @@ def run_chat(
                 _CONSOLE.print(f"  {mark} [bold]{name}[/]: [dim]{detail}[/]")
             _CONSOLE.print()
             continue
-        if low in {"/help", "help", "/?"}:
+        # Slash-prefixed help is the CLI's own command list. Bare "help" is a
+        # product question and falls through to help_message() below, which is
+        # what a user asking the chatbot for help actually wants.
+        if low in {"/help", "/?"}:
             _CONSOLE.print(
                 "[dim]Commands:[/] quit | /reset | /health | /help\n"
                 "[dim]Otherwise just type your question about TMS data.[/]\n"
             )
             continue
 
-        if low in GREETING_WORDS:
+        kind = classify_smalltalk(trimmed)
+        if kind is not None:
             if company_auth_enabled and not _ensure_company_access(user_id, company_id, role):
                 return 1
-            print_tms_response(greeting_message())
+            if kind == "reset":
+                memory.clear()
+                _CONSOLE.print("[dim]Session memory cleared.[/]\n")
+                continue
+            print_tms_response({
+                "help": help_message,
+                "greeting": greeting_message,
+                "thanks": thanks_message,
+                "bye": bye_message,
+            }[kind]())
             continue
 
         if company_auth_enabled and not _ensure_company_access(user_id, company_id, role):
@@ -335,8 +349,21 @@ def main() -> int:
     if company_auth_enabled and company_id is None:
         company_id = _prompt_company_id(user_company_id)
 
-    if company_auth_enabled and not _ensure_company_access(user_id, company_id, role):
-        return 1
+    if company_auth_enabled:
+        # A database outage must exit cleanly, not with a stack trace: the
+        # traceback tells the operator nothing they can act on, and buries the
+        # one line that matters.
+        try:
+            allowed = _ensure_company_access(user_id, company_id, role)
+        except Exception as exc:
+            _CONSOLE.print(
+                f"[red]Cannot start:[/] the database is unreachable ({exc}).\n"
+                "[dim]The assistant needs it for every question. Check that MySQL "
+                "is running and accepting connections, then try again.[/]"
+            )
+            return 1
+        if not allowed:
+            return 1
 
     try:
         return run_chat(

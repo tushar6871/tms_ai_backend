@@ -10,8 +10,5 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 # Prevent accidental DB / OpenAI probing during tests.
-os.environ.setdefault("TMS_USE_LLM_ROUTER", "0")
-os.environ.setdefault("TMS_USE_LLM_SYNTHESIS", "0")
-os.environ.setdefault("TMS_LLM_RETRIEVAL", "0")
 os.environ.setdefault("ENABLE_COMPANY_CHAT_AUTH", "0")
 os.environ.setdefault("TMS_LOG_CONSOLE_LEVEL", "ERROR")

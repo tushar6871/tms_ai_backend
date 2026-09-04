@@ -307,6 +307,66 @@ def resolve_entity(
     return result
 
 
+_KIND_TO_IDS = {
+    "company": "company_ids",
+    "location": "location_ids",
+    "area": "area_ids",
+    "toilet": "toilet_ids",
+    "sensor": "sensor_ids",
+}
+
+
+def resolve_place(term: str, scope: UserScope) -> Dict[str, Any]:
+    """Turn free text ("kumbha office") into org-tree id sets a filter can use.
+
+    Delegates to :func:`resolve_entity`, so the matcher, its scoring and the
+    ``_MIN_SIMILARITY`` floor are shared - there is exactly one place in this
+    codebase that decides whether a name matches.
+
+    ``matched: False`` is meaningful and must not be treated as "no filter": a
+    tool that falls back to the user's whole access after failing to find the
+    place they named is how "which devices at X" gets answered with company-wide
+    totals.
+    """
+    result = resolve_entity(term, scope)
+    matches = result.get("matches") or []
+    if not matches:
+        return {
+            "term": term,
+            "matched": False,
+            "candidates": [],
+            "reason": result.get("reason")
+            or f"'{term}' does not match anything in this user's access.",
+        }
+
+    top = matches[0]
+    kind = str(top.get("kind") or "")
+    ids_key = _KIND_TO_IDS.get(kind)
+    out: Dict[str, Any] = {
+        "term": term,
+        "matched": bool(ids_key),
+        "kind": kind,
+        "name": top.get("name"),
+        "parent": top.get("parent"),
+        "score": top.get("score"),
+    }
+    if ids_key:
+        out[ids_key] = {top.get("id")}
+    else:  # a kind with no filterable id: report it rather than silently widening
+        out["reason"] = f"matched a {kind!r}, which cannot be used as a place filter"
+
+    # Near-ties are reported so the caller can say "I read X as Y" instead of
+    # stopping to ask - a clarifying question the user rarely needs.
+    alternatives = [
+        {"kind": m.get("kind"), "name": m.get("name"), "score": m.get("score")}
+        for m in matches[1:4]
+        if (top.get("score") or 0) - (m.get("score") or 0) < 0.03
+    ]
+    if alternatives:
+        out["alternatives"] = alternatives
+    return out
+
+
 def scope_overview(scope: UserScope) -> Dict[str, Any]:
     """What this user is allowed to see - for 'which locations am I assigned?'."""
     catalog = build_catalog(scope)

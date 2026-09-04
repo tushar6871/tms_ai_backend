@@ -16,7 +16,12 @@ _PROJECT_ROOT = _HERE.parents[1]
 # line in .env - the file wins. Edit .env, or set TMS_IGNORE_DOTENV=1 to skip it
 # entirely when you need environment variables to take precedence.
 if os.getenv("TMS_IGNORE_DOTENV", "").strip().lower() not in {"1", "true", "yes"}:
-    load_dotenv(_PROJECT_ROOT / ".env", override=True)
+    # utf-8-sig, not utf-8: Notepad and PowerShell 5.1 write a BOM, and dotenv
+    # would then parse the first line's name as "﻿OPENAI_API_KEY". The
+    # variable silently goes missing and a stale one from the machine
+    # environment takes over - which is how a freshly pasted, funded key kept
+    # failing with the previous key's billing error.
+    load_dotenv(_PROJECT_ROOT / ".env", override=True, encoding="utf-8-sig")
 
 
 # The only role that bypasses per-user scoping (compared lowercased).
@@ -49,20 +54,21 @@ class Settings:
     tms_gases_max_devices: int
     tms_query_cache_ttl_sec: int
     tms_db_pool_size: int
+    # Short retry budget for transient connect failures (server momentarily
+    # out of connection slots). Permanent errors are never retried.
+    tms_db_connect_retries: int
     tms_db_read_timeout: int
     tms_db_connect_timeout: int
     tms_report_max_toilets: int
     tms_series_max_points: int
     redis_url: str
-    # Performance: LLM calls add seconds per message; keep off for fast chat
-    tms_use_llm_router: bool
-    tms_use_llm_synthesis: bool
-    # If True, Excel alerts only on executive summary / explicit "excel" or "export" in query
-    tms_excel_summary_only: bool
+    # TMS_USE_LLM_ROUTER / _SYNTHESIS / _RETRIEVAL and TMS_EXCEL_SUMMARY_ONLY were
+    # removed here: they were parsed, logged at startup as though they were live,
+    # and read by nothing. They were vestiges of the retired deterministic engine
+    # (see graph.py's "no pre-router" note), so a startup line reporting them
+    # actively misled anyone triaging behaviour.
     tms_water_history_points: int
     tms_max_devices_water_history: int
-    # Optional: LLM refines which DB slices to load (union with heuristic)
-    tms_llm_retrieval: bool
     # Agentic runtime controls
     tms_agent_max_steps: int
     tms_sql_row_cap: int
@@ -121,9 +127,9 @@ def ensure_valid_settings() -> "Settings":
     settings = get_settings()
     issues = validate_settings(settings)
     log.info(
-        "config loaded host=%s port=%s db=%s user=%s llm_router=%s llm_synth=%s llm_retrieval=%s",
+        "config loaded host=%s port=%s db=%s user=%s model=%s grounding=%s",
         settings.db_host, settings.db_port, settings.db_name, settings.db_user,
-        settings.tms_use_llm_router, settings.tms_use_llm_synthesis, settings.tms_llm_retrieval,
+        settings.openai_model, settings.tms_grounding_mode,
     )
     hard = [i for i in issues if "empty" in i or "out of range" in i]
     warn = [i for i in issues if i not in hard]
@@ -164,6 +170,9 @@ def get_settings() -> Settings:
             0, min(int(os.getenv("TMS_QUERY_CACHE_TTL_SEC", "30")), 3600)
         ),
         tms_db_pool_size=max(1, min(int(os.getenv("TMS_DB_POOL_SIZE", "5")), 50)),
+        tms_db_connect_retries=max(
+            1, min(int(os.getenv("TMS_DB_CONNECT_RETRIES", "3")), 10)
+        ),
         tms_db_read_timeout=max(5, min(int(os.getenv("TMS_DB_READ_TIMEOUT", "30")), 300)),
         tms_db_connect_timeout=max(3, min(int(os.getenv("TMS_DB_CONNECT_TIMEOUT", "10")), 60)),
         tms_report_max_toilets=max(
@@ -173,20 +182,16 @@ def get_settings() -> Settings:
             5, min(int(os.getenv("TMS_SERIES_MAX_POINTS", "30")), 200)
         ),
         redis_url=os.getenv("REDIS_URL", "").strip(),
-        tms_use_llm_router=os.getenv("TMS_USE_LLM_ROUTER", "0").strip().lower()
-        in {"1", "true", "yes"},
-        tms_use_llm_synthesis=os.getenv("TMS_USE_LLM_SYNTHESIS", "0").strip().lower()
-        in {"1", "true", "yes"},
-        tms_excel_summary_only=os.getenv("TMS_EXCEL_SUMMARY_ONLY", "1").strip().lower()
-        in {"1", "true", "yes"},
         tms_water_history_points=int(os.getenv("TMS_WATER_HISTORY_POINTS", "15")),
         tms_max_devices_water_history=int(os.getenv("TMS_MAX_DEVICES_WATER_HISTORY", "25")),
-        tms_llm_retrieval=os.getenv("TMS_LLM_RETRIEVAL", "0").strip().lower()
-        in {"1", "true", "yes"},
         tms_agent_max_steps=max(2, min(int(os.getenv("TMS_AGENT_MAX_STEPS", "6")), 12)),
         tms_sql_row_cap=max(1, min(int(os.getenv("TMS_SQL_ROW_CAP", "100")), 5000)),
+        # 6000 could not hold a nine-sensor fleet status (6426 chars), so the
+        # smallest realistic "show me everything" answer was already being
+        # trimmed. 20000 is ~5k tokens - affordable next to the ~6.7k of fixed
+        # prompt overhead - and covers roughly 32 sensors in full.
         tms_tool_output_max_chars=max(
-            2000, min(int(os.getenv("TMS_TOOL_OUTPUT_MAX_CHARS", "6000")), 50000)
+            2000, min(int(os.getenv("TMS_TOOL_OUTPUT_MAX_CHARS", "20000")), 50000)
         ),
         enable_company_chat_auth=os.getenv("ENABLE_COMPANY_CHAT_AUTH", "false")
         .strip()

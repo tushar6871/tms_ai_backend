@@ -45,14 +45,15 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from collections import defaultdict, deque
 from threading import Lock
-from typing import Deque, Dict, NamedTuple, Union
+from typing import Deque, Dict, List, NamedTuple, Union
 
 from flask import Flask, Response, g, jsonify, request
 from flask_cors import CORS
 
 from company_auth import UNAUTHORIZED_MESSAGE, validate_company_chat_access
 from config import get_settings
-from greeting import GREETING_WORDS, HELP_WORDS, greeting_message, help_message
+from greeting import (bye_message, classify_smalltalk, greeting_message,
+                      help_message, reset_message, thanks_message)
 from logging_setup import get_logger
 from main import run_query
 from sessions import build_session_store
@@ -77,12 +78,51 @@ SESSIONS = build_session_store(
 # Running several workers over an in-process store splits one conversation across
 # them, so history appears and disappears depending on which worker answers.
 _WORKERS = _int_env("WEB_CONCURRENCY", 1, 1, 64)
-if _WORKERS > 1 and not getattr(SESSIONS, "shared_across_workers", False):
-    _LOG.error(
-        "WEB_CONCURRENCY=%d with an in-process session store: conversation history "
-        "WILL be inconsistent across workers. Set REDIS_URL, or run a single worker "
-        "and scale with GUNICORN_THREADS instead.", _WORKERS,
+
+# Conditions the service runs under but should not. It still serves traffic, so
+# /health stays ok:true for the liveness probe - but a log line at startup is
+# not where anyone looks when users report that the assistant keeps forgetting
+# the conversation, so the state is reported on the endpoint too.
+def degraded_conditions(workers: int, sessions_shared: bool) -> List[str]:
+    """Misconfigurations the service survives but should not run under."""
+    out: List[str] = []
+    if workers > 1 and not sessions_shared:
+        out.append(
+            f"session_history_not_shared: WEB_CONCURRENCY={workers} with an "
+            "in-process session store. Follow-up questions lose the conversation "
+            "at random, depending on which worker answers. Set a reachable "
+            "REDIS_URL, or run one worker and scale with GUNICORN_THREADS."
+        )
+    return out
+
+
+_NO_SESSION_WARNED = False
+
+
+def _warn_if_stateless(session_id: str, rid: str) -> None:
+    """A request with no session_id gets no memory - say so, once.
+
+    history() returns [] and append() is a no-op when session_id is empty, both
+    silently. A frontend that never sends one therefore looks exactly like a
+    working integration whose assistant simply cannot remember anything, which
+    is how "it keeps asking me which location" reached us as a model complaint.
+    """
+    global _NO_SESSION_WARNED
+    if session_id or _NO_SESSION_WARNED:
+        return
+    _NO_SESSION_WARNED = True
+    _LOG.warning(
+        "request rid=%s carried no session_id: conversation memory is DISABLED "
+        "for it. Follow-up questions cannot resolve 'this'/'those'/'what about "
+        "the others'. Send a stable session_id per conversation.", rid,
     )
+
+
+DEGRADED: List[str] = degraded_conditions(
+    _WORKERS, bool(getattr(SESSIONS, "shared_across_workers", False))
+)
+for _condition in DEGRADED:
+    _LOG.error("running degraded: %s", _condition)
 
 # The agent cannot use a multi-megabyte question anyway, and an uncapped body is
 # free memory pressure.
@@ -214,8 +254,11 @@ def create_app() -> Flask:
 
     @app.get("/health")
     def health():
+        # ok reflects liveness only; `degraded` is how a misconfiguration that
+        # still serves traffic becomes visible.
         return jsonify({"ok": True, "service": "tms-agent-api",
-                        "sessions": SESSIONS.stats()})
+                        "sessions": SESSIONS.stats(),
+                        "degraded": DEGRADED})
 
     @app.post("/tmschat")
     def chat():
@@ -253,18 +296,30 @@ def create_app() -> Flask:
         if denied is not None:
             return denied
 
-        if query.lower() in HELP_WORDS:
-            return jsonify({"answer": help_message(), "intent": "help",
-                            "confidence": 1.0, "tool_calls": [],
-                            "session_id": session_id or None, "request_id": rid})
-
-        if query.lower() in GREETING_WORDS:
-            _LOG.info("chat rid=%s user_id=%s role=%s intent=greeting", rid, user_id, user_role)
-            return jsonify({"answer": greeting_message(), "intent": "greeting",
-                            "confidence": 1.0, "tool_calls": [],
-                            "session_id": session_id or None, "request_id": rid})
+        # Smalltalk short-circuits before the agent. Note none of these branches
+        # calls SESSIONS.append: a greeting is not conversational context, and
+        # appending a reset would immediately re-seed the history it just cleared.
+        kind = classify_smalltalk(query)
+        if kind is not None:
+            _LOG.info("chat rid=%s user_id=%s role=%s intent=%s",
+                      rid, user_id, user_role, kind)
+            payload = {"intent": kind, "confidence": 1.0, "tool_calls": [],
+                       "session_id": session_id or None, "request_id": rid}
+            if kind == "reset":
+                cleared = bool(session_id) and SESSIONS.reset(user_id, session_id)
+                payload["answer"] = reset_message(cleared)
+                payload["session_cleared"] = cleared
+            else:
+                payload["answer"] = {
+                    "help": help_message,
+                    "greeting": greeting_message,
+                    "thanks": thanks_message,
+                    "bye": bye_message,
+                }[kind]()
+            return jsonify(payload)
 
         # History is fetched for THIS user only; a session id alone grants nothing.
+        _warn_if_stateless(session_id, rid)
         history = SESSIONS.history(user_id, session_id)
 
         start = time.perf_counter()
@@ -346,15 +401,29 @@ def create_app() -> Flask:
         def _sse(event: str, data: dict) -> str:
             return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
+        # Resolved before the generator: `generate` runs after the request context
+        # closes, and a reset must take effect even if the client disconnects
+        # before reading the stream.
+        smalltalk = classify_smalltalk(query)
+        smalltalk_cleared = False
+        if smalltalk == "reset":
+            smalltalk_cleared = bool(session_id) and SESSIONS.reset(user_id, session_id)
+
         def generate():
-            if query.lower() in HELP_WORDS:
-                yield _sse("answer", {"answer": help_message(), "intent": "help",
-                                      "confidence": 1.0, "tool_calls": []})
-                yield _sse("done", {"request_id": rid})
-                return
-            if query.lower() in GREETING_WORDS:
-                yield _sse("answer", {"answer": greeting_message(), "intent": "greeting",
-                                      "confidence": 1.0, "tool_calls": []})
+            if smalltalk is not None:
+                if smalltalk == "reset":
+                    data = {"answer": reset_message(smalltalk_cleared),
+                            "intent": "reset", "confidence": 1.0, "tool_calls": [],
+                            "session_cleared": smalltalk_cleared}
+                else:
+                    data = {"answer": {
+                        "help": help_message,
+                        "greeting": greeting_message,
+                        "thanks": thanks_message,
+                        "bye": bye_message,
+                    }[smalltalk](), "intent": smalltalk,
+                        "confidence": 1.0, "tool_calls": []}
+                yield _sse("answer", data)
                 yield _sse("done", {"request_id": rid})
                 return
 

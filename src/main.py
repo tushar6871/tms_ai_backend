@@ -30,15 +30,20 @@ def main() -> int:
             user_role = arg.split("=", 1)[1].strip() or "admin"
 
     # Instant reply for bare greetings — avoids loading LangGraph / DB stack (~1–2s startup)
-    from greeting import GREETING_WORDS, HELP_WORDS, greeting_message, help_message
+    from greeting import (bye_message, classify_smalltalk, greeting_message,
+                          help_message, reset_message, thanks_message)
     from pretty_output import print_tms_response
 
-    low = query.strip().lower()
-    if low in HELP_WORDS:
-        print_tms_response(help_message())
-        return 0
-    if low in GREETING_WORDS:
-        print_tms_response(greeting_message())
+    kind = classify_smalltalk(query)
+    if kind is not None:
+        print_tms_response({
+            "help": help_message,
+            "greeting": greeting_message,
+            "thanks": thanks_message,
+            "bye": bye_message,
+            # A one-shot invocation keeps no memory, so there is nothing to clear.
+            "reset": lambda: "Nothing to clear in a one-shot command.",
+        }[kind]())
         return 0
 
     result = run_query(query, user_id=user_id, user_role=user_role)

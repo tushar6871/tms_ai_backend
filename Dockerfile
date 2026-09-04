@@ -22,6 +22,11 @@ EXPOSE 5001
 # shared through Redis; with the in-process fallback each worker would hold a
 # different slice of the conversation and history would come and go. api.py logs
 # an error at startup if that combination is detected.
+# The image otherwise runs UTC while the data is written in IST, which makes
+# every log timestamp read 5.5 hours off and used to make a date defaulted from
+# the app clock select the wrong day. Dates now come from the database
+# (db.db_today), so this is about readable logs; override with -e TZ=... .
+ENV TZ=Asia/Kolkata
 ENV WEB_CONCURRENCY=2 \
     GUNICORN_THREADS=8 \
     GUNICORN_TIMEOUT=180

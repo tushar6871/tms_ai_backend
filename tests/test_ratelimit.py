@@ -14,6 +14,7 @@ from ratelimit import (
     GovernedTransport,
     ModelBudget,
     RateGovernor,
+    RequestTooLarge,
     _estimate_tokens,
     _parse_reset,
 )
@@ -87,6 +88,16 @@ class TestGovernor(unittest.TestCase):
             g.acquire("gpt-4o", 1000)
         self.assertLess(time.perf_counter() - t0, 5.0, "must not block indefinitely")
 
+    def test_request_larger_than_the_window_fails_fast(self):
+        """Waiting cannot help a request the whole window could never hold."""
+        g = RateGovernor(default_tpm=1000, default_rpm=100, reserve_pct=0.10,
+                         max_wait_sec=45.0)
+        t0 = time.perf_counter()
+        with self.assertRaises(RequestTooLarge):
+            g.acquire("gpt-4o", 950)  # over the 900 usable of a 1000/min ceiling
+        self.assertLess(time.perf_counter() - t0, 1.0,
+                        "must not burn the wait budget on a hopeless request")
+
     def test_stats_are_reported(self):
         g = RateGovernor(default_tpm=1000, default_rpm=100, reserve_pct=0.0)
         g.acquire("gpt-4o", 10)
@@ -113,6 +124,32 @@ class TestGovernedTransport(unittest.TestCase):
         b = get_governor().budget("unit-test-model")
         self.assertEqual(b.limit_tokens, 30000)
         self.assertEqual(b.remaining_tokens, 999)
+
+    def test_permanent_429_is_marked_not_to_be_retried(self):
+        """A spent balance is a standing state; retrying it re-spends the budget."""
+        body = {"error": {"message": "You have no credits remaining.",
+                          "code": "credit_balance_exhausted"}}
+
+        def handler(request):
+            return httpx.Response(429, json=body, request=request)
+
+        r = self._client(handler).post(
+            "https://api.openai.com/v1/chat/completions",
+            json={"model": "unit-test-permanent", "messages": []})
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(r.headers.get("x-should-retry"), "false")
+        self.assertIn("no credits remaining", r.text)  # body survives re-wrapping
+
+    def test_transient_429_stays_retryable(self):
+        def handler(request):
+            return httpx.Response(429, json={"error": {
+                "message": "Rate limit reached for gpt-4o ... on tokens per min (TPM)",
+                "code": "rate_limit_exceeded"}}, request=request)
+
+        r = self._client(handler).post(
+            "https://api.openai.com/v1/chat/completions",
+            json={"model": "unit-test-transient", "messages": []})
+        self.assertIsNone(r.headers.get("x-should-retry"))
 
     def test_non_chat_paths_are_passed_through_untouched(self):
         seen = {}

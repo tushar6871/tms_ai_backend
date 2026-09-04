@@ -22,6 +22,25 @@ def _log_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "logs"
 
 
+class _SharedRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler that tolerates a second process holding the log.
+
+    On Windows a file cannot be renamed while another handle is open, so when
+    the API and the CLI (or two CLI sessions) both log, whichever one crosses
+    maxBytes first fails the rollover with WinError 32. Python then prints a
+    "--- Logging error ---" traceback for EVERY subsequent record, which buried
+    the chat output in stack traces. Skipping a rollover is harmless - the file
+    grows a little past the cap until a process holding it alone can rotate.
+    """
+
+    def doRollover(self):  # noqa: N802 - stdlib name
+        try:
+            super().doRollover()
+        except (PermissionError, OSError):
+            if self.stream is None:
+                self.stream = self._open()
+
+
 def setup_logging() -> logging.Logger:
     global _INITIALIZED
     logger = logging.getLogger(_LOGGER_NAME)
@@ -47,7 +66,7 @@ def setup_logging() -> logging.Logger:
     try:
         log_dir = _log_dir()
         log_dir.mkdir(parents=True, exist_ok=True)
-        fh = RotatingFileHandler(
+        fh = _SharedRotatingFileHandler(
             log_dir / "tms_agent.log",
             maxBytes=2_000_000,
             backupCount=3,

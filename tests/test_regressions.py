@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from tests import conftest  # noqa: F401
@@ -95,10 +96,20 @@ class Bug21SessionEviction(unittest.TestCase):
 # --------------------------------------------------------------- BUG-06 ----
 class Bug06TransportPolicy(unittest.TestCase):
     def test_timeout_and_retries_are_explicit(self):
+        """Both are set deliberately rather than left to the library defaults.
+
+        The retry count was originally pinned above the SDK default on the
+        assumption that more retries are safer. Under a tokens-per-minute
+        ceiling they are not: every retry re-sends the entire prompt and is
+        charged against the same budget that just refused it, so a high count
+        deepens the outage it was meant to ride out. The governor now prevents
+        the 429 instead, and a permanent one is not retried at all.
+        """
         from config import get_settings
         s = get_settings()
         self.assertLessEqual(s.tms_openai_timeout_sec, 600)
-        self.assertGreater(s.tms_openai_max_retries, 2)  # more than the SDK default
+        self.assertGreaterEqual(s.tms_openai_max_retries, 1)
+        self.assertLessEqual(s.tms_openai_max_retries, 3)
 
     def test_model_is_built_with_them(self):
         from config import get_settings
@@ -445,6 +456,405 @@ class Bug32ActiveVersusOnline(unittest.TestCase):
                 for i in range(9)]
         size = len(json.dumps(summarize_sensor_status(rows), default=str))
         self.assertLess(size, get_settings().tms_tool_output_max_chars)
+
+
+# --------------------------------------------------------------- BUG-33 ----
+class Bug33DotenvBomOrphansTheFirstVariable(unittest.TestCase):
+    """A BOM in .env made the first variable unreadable, and nothing said so.
+
+    Notepad and Windows PowerShell 5.1 save UTF-8 with a BOM. dotenv read as
+    plain utf-8 then names the first variable with the BOM still attached, so
+    OPENAI_API_KEY is simply absent and a stale value from the machine
+    environment takes over. A freshly pasted, funded key kept failing with the
+    previous key's billing error, and the app reported a billing problem
+    because from where it stood that is exactly what it saw.
+    """
+
+    BOM = b'\xef' + b'\xbb' + b'\xbf'
+
+    def _write(self, body, bom):
+        import tempfile
+
+        path = Path(tempfile.mkdtemp()) / ".env"
+        raw = body.encode("utf-8")
+        path.write_bytes(self.BOM + raw if bom else raw)
+        return str(path)
+
+    def test_bom_no_longer_hides_the_first_variable(self):
+        from dotenv import dotenv_values
+
+        path = self._write("OPENAI_API_KEY=sk-test-123\n"
+                           "OPENAI_MODEL=gpt-4o-mini\n", bom=True)
+        # what the bug looked like...
+        self.assertNotIn("OPENAI_API_KEY", dotenv_values(path, encoding="utf-8"))
+        # ...and utf-8-sig, which config.py now uses, is the fix.
+        self.assertEqual(dotenv_values(path, encoding="utf-8-sig")["OPENAI_API_KEY"],
+                         "sk-test-123")
+
+    def test_config_loads_env_with_utf8_sig(self):
+        src = Path(__file__).resolve().parent.parent / "src" / "config.py"
+        self.assertIn('encoding="utf-8-sig"', src.read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------- BUG-34 ----
+class Bug34TruncationHandedTheModelAFragment(unittest.TestCase):
+    """Over-cap tool output was sliced mid-row, so "show me all" never could.
+
+    cap_json used to replace the payload with a raw slice of its own JSON text.
+    The model got a fragment cut off inside a row: it reported the few rows it
+    could still parse, guessed at the count of the rest ("3 more omitted", then
+    "5 more" for the same nine sensors), and when the user asked for all of them
+    it called the tool again and again until the graph hit its recursion limit.
+    Nine sensors were enough to trigger it - 6426 chars against a 6000 cap.
+    """
+
+    def test_rows_are_shed_whole_and_counted(self):
+        import json
+        from tools.tool_output import cap_json
+
+        payload = {"sensors": [{"id": i, "blurb": "y" * 120} for i in range(40)]}
+        out = json.loads(cap_json(payload, max_chars=3000))
+        self.assertLessEqual(len(json.dumps(out)), 3200)
+        self.assertEqual(out["rows_total"], 40)
+        self.assertEqual(out["rows_shown"] + out["rows_omitted"], 40)
+        # every surviving row is whole, not a fragment
+        for row in out["sensors"]:
+            self.assertEqual(set(row), {"id", "blurb"})
+            self.assertEqual(len(row["blurb"]), 120)
+        self.assertIn("omitted", out["note"])
+
+    def test_payload_that_fits_is_untouched(self):
+        import json
+        from tools.tool_output import cap_json
+
+        payload = {"sensors": [{"id": 1}], "n": 1}
+        self.assertEqual(json.loads(cap_json(payload, max_chars=5000)), payload)
+
+    def test_cap_holds_a_small_fleet_whole(self):
+        """The default must fit the smallest realistic "everything" answer."""
+        from config import get_settings
+
+        self.assertGreaterEqual(get_settings().tms_tool_output_max_chars, 10000)
+
+    def test_recursion_limit_is_explained_not_dumped(self):
+        from agents.agent import _friendly_agent_error
+
+        msg = _friendly_agent_error(RuntimeError(
+            "Recursion limit of 13 reached without hitting a stop condition. "
+            "You can increase the limit by setting the `recursion_limit` config key."))
+        self.assertIn("narrower", msg.lower())
+        self.assertNotIn("recursion_limit", msg)
+
+
+# --------------------------------------------------------------- BUG-35 ----
+class Bug35CountsAttachedToTheWrongLabel(unittest.TestCase):
+    """"5 online, 4 offline" under a table showing 4 online and 5 offline.
+
+    The tools compute these counts and put them in the payload; the model only
+    copies them, and that is where it slipped. Every number in the sentence
+    appears in the evidence, so the number spot-check passed it - what was wrong
+    was which label each number was attached to. The check must be narrow: a
+    scoped answer legitimately reports a count smaller than the fleet total.
+    """
+
+    EVIDENCE = ('[latest_sensor_status] {"sensor_count": 9, "online_count": 4, '
+                '"offline_count": 5, "sensors": []}')
+
+    def _check(self, answer):
+        from grounding import _miscounted_connectivity
+
+        return _miscounted_connectivity(answer, self.EVIDENCE)
+
+    def test_transposed_counts_are_caught(self):
+        self.assertIsNotNone(
+            self._check("5 of the 9 sensors are currently online, while 4 are offline."))
+        self.assertIsNotNone(self._check("Online: 5, Offline: 4"))
+
+    def test_wrong_fleet_wide_count_is_caught(self):
+        self.assertIsNotNone(self._check("7 of the 9 sensors are online."))
+        self.assertIsNotNone(self._check("3 of the 9 sensors are offline."))
+
+    def test_correct_answers_are_not_rejected(self):
+        for good in ("4 of the 9 sensors are online; 5 are offline.",
+                     "4 of the 9 sensors are online, and 5 are offline.",
+                     "- Online: 4\n- Offline: 5",
+                     "Toilet1 is online. Z1 T1 is offline.",
+                     "No sensors are currently online; all 9 are offline."):
+            self.assertIsNone(self._check(good), good)
+
+    def test_a_scoped_subset_is_not_a_contradiction(self):
+        """One site's 2-of-3 is not the fleet's 4-of-9."""
+        self.assertIsNone(self._check("At School Campus (3 sensors): 2 are online."))
+
+    def test_disagreeing_tool_results_stand_the_check_down(self):
+        """Two scopes in one evidence blob give no single value to check."""
+        from grounding import _miscounted_connectivity
+
+        two = (self.EVIDENCE + ' [other] {"online_count": 2, "offline_count": 1}')
+        self.assertIsNone(_miscounted_connectivity("Online: 5, Offline: 4", two))
+
+    def test_the_verdict_reaches_deterministic_check(self):
+        from grounding import deterministic_check
+
+        v = deterministic_check(
+            "5 of the 9 sensors are currently online, while 4 are offline.",
+            self.EVIDENCE, tool_calls=["latest_sensor_status"], is_data_question=True)
+        self.assertFalse(v.grounded)
+        self.assertIn("swapped", v.reason)
+
+
+# --------------------------------------------------------------- BUG-36 ----
+class Bug36AcknowledgementTreatedAsNoise(unittest.TestCase):
+    """"fine" got "I didn't catch what you need. Could you please clarify?"
+
+    The user was saying they were happy with the answer. It reached the agent,
+    which judged a one-word message to be noise despite the prompt saying a
+    short word never is. Acknowledgements are cheap to settle deterministically,
+    so they no longer depend on the model's judgement - or cost a call.
+    """
+
+    def test_acknowledgements_are_settled_without_the_agent(self):
+        from greeting import classify_smalltalk
+
+        for word in ("fine", "good", "okay", "alright", "understood",
+                     "theek hai", "accha", "badhiya"):
+            self.assertEqual(classify_smalltalk(word), "thanks", word)
+
+    def test_confirmations_still_reach_the_agent(self):
+        """"yes" answers a question the assistant just asked - it needs history."""
+        from greeting import classify_smalltalk
+
+        for word in ("yes", "yeah", "yep", "sure"):
+            self.assertIsNone(classify_smalltalk(word), word)
+
+    def test_a_real_question_opening_with_one_is_not_swallowed(self):
+        from greeting import classify_smalltalk
+
+        self.assertIsNone(classify_smalltalk("fine but which one is offline"))
+
+
+# --------------------------------------------------------------- BUG-37 ----
+class Bug37SplitSessionsAcrossWorkers(unittest.TestCase):
+    """Two workers over an in-process store lose the conversation at random.
+
+    The Dockerfile ships WEB_CONCURRENCY=2 and its own comment says that is only
+    safe with REDIS_URL set. With Redis refusing connections the store falls back
+    to per-worker memory, so a follow-up answered by the other worker sees no
+    history: "what about the other toilets?" came back as "please specify which
+    location". Startup logged it, but /health still reported ok:true, so nothing
+    a person actually looks at said the deployment was broken.
+    """
+
+    def test_two_workers_without_a_shared_store_is_reported(self):
+        from api import degraded_conditions
+
+        found = degraded_conditions(workers=2, sessions_shared=False)
+        self.assertEqual(len(found), 1)
+        self.assertIn("session_history_not_shared", found[0])
+        self.assertIn("REDIS_URL", found[0])
+
+    def test_healthy_combinations_report_nothing(self):
+        from api import degraded_conditions
+
+        self.assertEqual(degraded_conditions(workers=2, sessions_shared=True), [])
+        self.assertEqual(degraded_conditions(workers=1, sessions_shared=False), [])
+
+    def test_a_request_without_a_session_id_is_not_silent(self):
+        """No session_id means no memory at all - history() and append() no-op."""
+        import api
+
+        api._NO_SESSION_WARNED = False
+        with self.assertLogs("tms_agent.api", level="WARNING") as caught:
+            api._warn_if_stateless("", "rid-1")
+        self.assertIn("conversation memory is DISABLED", "".join(caught.output))
+
+    def test_the_stateless_warning_does_not_repeat(self):
+        import api
+
+        api._NO_SESSION_WARNED = False
+        with self.assertLogs("tms_agent.api", level="WARNING"):
+            api._warn_if_stateless("", "rid-1")
+        with self.assertRaises(AssertionError):   # nothing logged the second time
+            with self.assertLogs("tms_agent.api", level="WARNING"):
+                api._warn_if_stateless("", "rid-2")
+
+    def test_a_request_with_a_session_id_logs_nothing(self):
+        import api
+
+        api._NO_SESSION_WARNED = False
+        with self.assertRaises(AssertionError):
+            with self.assertLogs("tms_agent.api", level="WARNING"):
+                api._warn_if_stateless("abc", "rid-3")
+
+
+# --------------------------------------------------------------- BUG-38 ----
+class Bug38WarningGasesMaskedByACritical(unittest.TestCase):
+    """"Which toilets are in warning?" answered "none" while two had warnings.
+
+    warning_count counts sensors whose WORST gas is warning. A sensor sitting at
+    critical on one gas and warning on another therefore counted as critical
+    only, and its warning gases vanished from every answer - the payload had no
+    field that mentioned them, so the model could not have reported them even if
+    it wanted to. Z2 T1 (H2S, CO2) and TOILET 1 (NH3) were invisible this way.
+    """
+
+    def _rows(self):
+        # Warning bands are per-sensor (effective_<gas>_warning); spelled out here
+        # so the test does not depend on tenant configuration. "Masked" is
+        # critical on CO2 and warning on NH3 at the same time.
+        return [
+            {"device_id": "AA", "toilet_name": "Masked", "connectivity_status": "offline",
+             "sensor_active": 1, "nh3": 30.0, "h2s": 0.0, "co2": 100000.0, "ch4": 0.0,
+             "effective_nh3_warning": 25.0, "effective_co2_warning": 700.0},
+            {"device_id": "BB", "toilet_name": "Clean", "connectivity_status": "online",
+             "sensor_active": 1, "nh3": 0.0, "h2s": 0.0, "co2": 100.0, "ch4": 0.0,
+             "effective_nh3_warning": 25.0, "effective_co2_warning": 700.0},
+        ]
+
+    def test_a_gas_in_warning_is_named_even_when_worst_is_critical(self):
+        from tools.tool_output import summarize_sensor_status
+
+        out = summarize_sensor_status(self._rows())
+        masked = next(s for s in out["sensors"] if s["toilet_name"] == "Masked")
+        self.assertEqual(masked["severity"]["worst"], "critical")
+        self.assertEqual(masked["severity"]["nh3"], "warning")
+        # worst-based counting still says zero...
+        self.assertEqual(out["warning_count"], 0)
+        # ...but the sensor is no longer invisible.
+        self.assertIn("Masked", out["sensors_with_a_gas_in_warning"])
+        self.assertEqual(out["gas_in_warning_count"], 1)
+
+    def test_a_clean_sensor_is_not_listed(self):
+        from tools.tool_output import summarize_sensor_status
+
+        out = summarize_sensor_status(self._rows())
+        self.assertNotIn("Clean", out["sensors_with_a_gas_in_warning"])
+
+    def test_the_note_tells_the_model_not_to_answer_none(self):
+        from tools.tool_output import summarize_sensor_status
+
+        note = summarize_sensor_status(self._rows())["note"]
+        self.assertIn("sensors_with_a_gas_in_warning", note)
+        self.assertIn("never answer a bare", note)
+
+
+# --------------------------------------------------------------- BUG-39 ----
+class Bug39SizeTrimErasedThePayloadsOwnNote(unittest.TestCase):
+    """Row-shedding overwrote `note`, deleting what the tool had said.
+
+    Introduced with the row-aware truncation fix. A SQL result's note already
+    records how many rows the DATABASE held ("Showing first 100 of 500"); after
+    the overwrite the model saw only "80 of 100 omitted" and could report 100 as
+    the total. On a large fleet it deleted the note explaining provisioned vs
+    online and "use the computed severity" - exactly when the payload is big
+    enough to need it.
+    """
+
+    def test_an_existing_note_survives_and_is_extended(self):
+        import json
+        from tools.tool_output import cap_json
+
+        payload = {
+            "sql": "SELECT ...", "row_count": 500, "truncated": True,
+            "rows": [{"id": i, "blob": "x" * 100} for i in range(100)],
+            "note": "Showing first 100 of 500 rows.",
+        }
+        out = json.loads(cap_json(payload, max_chars=3000))
+        self.assertIn("Showing first 100 of 500 rows.", out["note"])
+        self.assertIn("IN THIS RESULT", out["note"])
+        self.assertEqual(out["row_count"], 500)      # the real total is intact
+        self.assertLess(out["rows_shown"], out["rows_total"])
+
+    def test_a_payload_without_a_note_still_gets_one(self):
+        import json
+        from tools.tool_output import cap_json
+
+        out = json.loads(cap_json(
+            {"rows": [{"id": i, "blob": "y" * 100} for i in range(40)]}, max_chars=2000))
+        self.assertIn("dropped to stay within the token limit", out["note"])
+
+
+# --------------------------------------------------------------- BUG-40 ----
+class Bug40TodayCameFromTheAppClock(unittest.TestCase):
+    """A date defaulted from the app clock, then compared with DATE(created_at).
+
+    Relative windows use SQL NOW() and were always safe. Defaulted dates were
+    not: the container ships without TZ, so it runs UTC while the data is
+    written in IST, and "today's report" meant yesterday for the first 5.5 hours
+    of every day - silently, with a plausible-looking empty result.
+    """
+
+    def setUp(self):
+        import db
+
+        db._TODAY_CACHE = (0.0, "")
+
+    def tearDown(self):
+        import db
+
+        db._TODAY_CACHE = (0.0, "")
+
+    def test_the_database_date_is_used_not_the_local_one(self):
+        import db
+
+        with patch.object(db, "run_query", return_value=[{"d": "2019-01-01"}]):
+            self.assertEqual(db.db_today(), "2019-01-01")
+
+    def test_the_answer_is_cached_rather_than_queried_per_call(self):
+        import db
+
+        with patch.object(db, "run_query", return_value=[{"d": "2019-01-01"}]) as q:
+            db.db_today()
+            db.db_today()
+            db.db_today()
+        self.assertEqual(q.call_count, 1)
+
+    def test_a_database_outage_falls_back_instead_of_raising(self):
+        import db
+        from datetime import date
+
+        with patch.object(db, "run_query", side_effect=RuntimeError("db down")):
+            self.assertEqual(db.db_today(), str(date.today()))
+
+
+# --------------------------------------------------------------- BUG-41 ----
+class Bug41ImpossibleCleanerDurations(unittest.TestCase):
+    """"Total Minutes: -27" was reported to the user as a fact.
+
+    cleaner_log rows whose out_time precedes in_time carry a negative
+    total_minutes. They were summed as if real, so a roster total could be
+    negative - or quietly understated by a positive-looking number.
+    """
+
+    def _tool(self, rows):
+        from unittest import mock
+        import tools.agent_tools as at
+
+        with mock.patch.object(at, "get_cleaner_roster", return_value=rows):
+            tools = {t.name: t for t in at.build_tools(1, "super_admin")}
+            return tools["list_cleaners"].invoke({})
+
+    def test_suspect_rows_are_counted_and_explained(self):
+        import json
+
+        out = json.loads(self._tool([
+            {"name": "A", "rfid": 1, "total_check_ins": 5,
+             "total_minutes": 278, "suspect_duration_rows": 1},
+        ]))
+        self.assertEqual(out["suspect_duration_rows"], 1)
+        self.assertIn("negative duration", out["note"])
+        self.assertIn("EXCLUDED", out["note"])
+
+    def test_clean_data_gets_no_warning_note(self):
+        import json
+
+        out = json.loads(self._tool([
+            {"name": "A", "rfid": 1, "total_check_ins": 5,
+             "total_minutes": 120, "suspect_duration_rows": 0},
+        ]))
+        self.assertNotIn("suspect_duration_rows", out)
+        self.assertNotIn("note", out)
+        self.assertEqual(out["cleaner_count"], 1)
 
 
 if __name__ == "__main__":

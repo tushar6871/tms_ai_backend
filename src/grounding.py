@@ -97,7 +97,14 @@ def _evidence_has_successful_rows(evidence: str) -> bool:
     low = (evidence or "").lower()
     if '"row_count": 0' in low:
         low = low.replace('"row_count": 0', "")
-    return '"rows":' in low or '"row_count":' in low or '"matches":' in low         or '"devices":' in low or '"sensors":' in low or '"locations":' in low
+    return (
+        '"rows":' in low or '"row_count":' in low or '"matches":' in low
+        or '"devices":' in low or '"sensors":' in low or '"locations":' in low
+        # The alerts tools key their payload on "alerts"/"alert_count". Without
+        # these, "nothing is in alarm right now" - a correct, useful answer -
+        # would be rejected as an unsupported absence claim.
+        or '"alerts":' in low or '"alert_count":' in low
+    )
 
 
 _ONLINE_CLAIM = ("currently online", "are online", "is online", "online sensors",
@@ -139,17 +146,139 @@ def _contradicts_connectivity(answer: str, evidence: str) -> bool:
     return bool(offline)
 
 
+# The tools compute the connectivity counts themselves and put them in the
+# payload; the model only has to copy them. Copying is exactly where it slipped:
+# it produced "5 of the 9 sensors are currently online, while 4 are offline"
+# directly under its own table showing 4 online and 5 offline. Every number in
+# that sentence appears in the evidence, so the number spot-check below passes
+# it - the error is in which label each number was attached to.
+_COUNT_FIELDS = {"online": "online_count", "offline": "offline_count"}
+_TOTAL_FIELDS = ("sensor_count", "provisioned_count")
+
+
+def _evidence_count(evidence: str, field: str) -> Optional[int]:
+    """The tool-reported value for a count field, if it is unambiguous.
+
+    Several tool results can appear in one evidence blob. When they disagree
+    about a field they are describing different scopes, and no single value can
+    be checked against - so the check stands down rather than guess.
+    """
+    values = {int(m) for m in re.findall(rf'"{field}"\s*:\s*(\d+)', evidence or "")}
+    return values.pop() if len(values) == 1 else None
+
+
+def _claimed_counts(answer: str, word: str) -> set:
+    """Numbers the answer attaches to "online"/"offline"."""
+    low = (answer or "").lower()
+    found = set()
+    patterns = (
+        rf"(\d+)\s+(?:of\s+(?:the\s+)?\d+\s+)?(?:sensors?|toilets?|devices?|units?)?"
+        rf"\s*(?:are|is|were)?\s*(?:currently\s+)?{word}\b",
+        rf"\b{word}\b\s*[:\-]\s*(\d+)",
+    )
+    for pat in patterns:
+        found.update(int(m) for m in re.findall(pat, low))
+    return found
+
+
+def _of_total_claims(answer: str, word: str) -> List[tuple]:
+    """(claimed, total) pairs from "N of the M sensors ... online" phrasing.
+
+    The gap may not cross a digit or a clause break: "4 of the 9 sensors are
+    online; 5 are offline" must yield (4, 9) for online only - reading it as
+    an offline claim of 4 would reject a perfectly correct answer.
+    """
+    low = (answer or "").lower()
+    pat = (rf"(\d+)\s+of\s+(?:the\s+)?(\d+)\s+"
+           rf"(?:sensors?|toilets?|devices?|units?)[^.;,\n\d]{{0,40}}?\b{word}\b")
+    return [(int(a), int(b)) for a, b in re.findall(pat, low)]
+
+
+def _miscounted_connectivity(answer: str, evidence: str) -> Optional[str]:
+    """Counts stated against the wrong label, or against the wrong total."""
+    online = _evidence_count(evidence, _COUNT_FIELDS["online"])
+    offline = _evidence_count(evidence, _COUNT_FIELDS["offline"])
+    if online is None or offline is None:
+        return None
+
+    # 1. Transposed: the pair is exactly reversed. A subset of the fleet can
+    #    legitimately be smaller than the total, but it cannot be the mirror
+    #    image of it, so this is safe to fail outright.
+    if online != offline:
+        if offline in _claimed_counts(answer, "online") and                 online in _claimed_counts(answer, "offline"):
+            return (f"answer states {offline} online and {online} offline; the tool "
+                    f"output says {online} online and {offline} offline - the two "
+                    "counts are swapped")
+
+    # 2. "N of the M sensors are online" where M is the fleet total the tools
+    #    reported: the claim is explicitly fleet-wide, so N must be the
+    #    fleet-wide count. A scoped answer names a smaller total and is skipped.
+    totals = {t for t in (_evidence_count(evidence, f) for f in _TOTAL_FIELDS)
+              if t is not None}
+    for word, actual in (("online", online), ("offline", offline)):
+        for claimed, total in _of_total_claims(answer, word):
+            if total in totals and claimed != actual:
+                return (f"answer states {claimed} of {total} sensors are {word}; "
+                        f"the tool output says {actual}")
+    return None
+
+
+# "alerts in the last two weeks" was once answered from sensor_master install
+# dates. Both layers passed it: the dates WERE in the evidence, just from a table
+# that holds no alarms. The LLM verifier cannot catch this - it is deliberately
+# told to judge only whether the evidence contains the claim, because teaching it
+# relevance is what previously made it reject real install dates as "in the
+# future". So the check lives here, and is kept deliberately narrow.
+_TIME_RANGE_RE = re.compile(
+    r"\b(?:last|past|previous)\s+\d*\s*"
+    r"(?:day|days|week|weeks|month|months|hour|hours|year|years)\b"
+    r"|\byesterday\b|\bthis\s+(?:week|month)\b|\bsince\b|\bbetween\b",
+    re.IGNORECASE,
+)
+_ALERT_WORDS = ("alert", "alarm", "warning", "critical", "breach", "violation")
+_TIME_AWARE_TOOLS = frozenset({
+    "alert_history", "current_alerts", "query_database", "gases_by_date",
+    "gases_within_minutes", "gas_series", "water_trend", "cleaner_daily_report",
+    "worker_daily", "executive_summary",
+})
+
+
+def _alert_range_without_a_time_tool(
+    user_query: str, tool_calls: Sequence[str]
+) -> bool:
+    """True only when ALL three hold, so it cannot fire on a well-sourced answer."""
+    q = (user_query or "").lower()
+    if not any(w in q for w in _ALERT_WORDS):
+        return False
+    if not _TIME_RANGE_RE.search(q):
+        return False
+    return not any(t in _TIME_AWARE_TOOLS for t in (tool_calls or ()))
+
+
 def deterministic_check(
     answer: str,
     evidence: str,
     *,
     tool_calls: Sequence[str],
     is_data_question: bool,
+    user_query: str = "",
 ) -> Verdict:
-    """Fast, no-cost checks. Returns grounded=False only on hard failures."""
+    """Fast, no-cost checks. Returns grounded=False only on hard failures.
+
+    ``user_query`` is keyword-only with a default so existing callers and tests
+    keep working unchanged.
+    """
     text = (answer or "").strip()
     if not text:
         return Verdict(False, "empty answer")
+
+    if is_data_question and _alert_range_without_a_time_tool(user_query, tool_calls):
+        return Verdict(
+            False,
+            "the question asks about alerts over a time period, but no alarm or "
+            "time-ranged tool was called - sensor_master installation dates do "
+            "not answer it; call alert_history",
+        )
 
     if is_data_question and not tool_calls:
         return Verdict(
@@ -181,6 +310,11 @@ def deterministic_check(
             "answer describes sensors as online, but every sensor in the tool "
             "output has connectivity_status=offline",
         )
+
+    if is_data_question:
+        miscount = _miscounted_connectivity(text, evidence)
+        if miscount:
+            return Verdict(False, miscount)
 
     present = _evidence_numbers(evidence)
     unsupported = [n for n in _iter_numbers(text) if n not in present]
@@ -218,7 +352,15 @@ def _verifier_system() -> str:
     """
     from datetime import date
 
-    return f"Today's date is {date.today()}.\n\n{_VERIFIER_SYSTEM}"
+    # The database's date, for the same reason as the agent prompt: in a UTC
+    # container with IST data the app clock and the data disagree about "today".
+    try:
+        from db import db_today
+
+        today = db_today()
+    except Exception:  # verification must not fail because the DB is down
+        today = str(date.today())
+    return f"Today's date is {today}.\n\n{_VERIFIER_SYSTEM}"
 
 
 def llm_check(

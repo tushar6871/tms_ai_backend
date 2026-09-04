@@ -18,5 +18,4 @@ class GraphState(TypedDict, total=False):
     errors: List[str]
     tool_calls: List[str]
     raw_data: Dict[str, Any]
-    response_mode: Optional[str]
     history: List[Tuple[str, str]]

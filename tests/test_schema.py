@@ -27,9 +27,10 @@ class TestRegistryShape(unittest.TestCase):
         self.assertEqual(schema.BLOCKED_TABLES & schema.scoped_tables(), frozenset())
 
     def test_indirect_templates_only_use_known_placeholders(self):
-        allowed = {"device_time", "company_ids", "sensor_ids"}
+        allowed = {"device_time", "company_ids", "sensor_ids", "toilet_grants"}
         for tbl, (_col, tpl) in schema.INDIRECT_TABLES.items():
-            rendered = tpl.format(device_time="1=1", company_ids="1", sensor_ids="1")
+            rendered = tpl.format(device_time="1=1", company_ids="1", sensor_ids="1",
+                                  toilet_grants="1=1")
             self.assertNotIn("{", rendered, f"{tbl}: unknown placeholder in template")
 
     def test_blocked_tables_are_hidden_from_the_model(self):

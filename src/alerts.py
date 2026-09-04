@@ -6,7 +6,9 @@ from typing import Any, Dict, List, Tuple
 
 from agents.analytics import water_drop_analysis
 from config import Settings
-from thresholds import effective_gas_thresholds
+from thresholds import (GASES, classify_gas_severity, classify_water_severity,
+                        effective_gas_bands, effective_gas_thresholds,
+                        effective_water_bands)
 
 
 @dataclass
@@ -45,17 +47,24 @@ def evaluate_water_alerts(
         hist = water_histories.get(did, [])
         wa = water_drop_analysis(hist, rapid_drop_threshold=settings.tms_water_rapid_drop)
         rapid = bool(wa.get("rapid_drop"))
-        low = (w_pct is not None and wp is not None and wp < settings.tms_water_low) or (
-            w_pct is None and w is not None and wv < settings.tms_water_low
-        )
+        # Per-sensor bands, falling back to the global default. Previously every
+        # toilet was judged against settings.tms_water_low alone, so a tank with
+        # its own configured floor was evaluated against someone else's number.
+        bands = effective_water_bands(row, settings)
+        water_severity = classify_water_severity(row, settings)
+        low_limit = bands["low"]
+        crit_limit = bands["critical"]
+        low = water_severity in ("low", "critical")
         stress = rapid and foot >= settings.tms_high_footfall
 
         alert_bits: List[str] = []
         if low:
+            label = "CRITICAL WATER" if water_severity == "critical" else "LOW WATER"
+            limit = crit_limit if water_severity == "critical" else low_limit
             if w_pct is not None and wp is not None:
-                alert_bits.append(f"LOW WATER ({wp:.1f}% < {settings.tms_water_low}%)")
+                alert_bits.append(f"{label} ({wp:.1f}% < {limit:g}%)")
             else:
-                alert_bits.append(f"LOW WATER ({wv:.1f} < {settings.tms_water_low})")
+                alert_bits.append(f"{label} ({wv:.1f} < {limit:g})")
         if rapid:
             alert_bits.append(
                 f"RAPID DROP (Δ≈{wa.get('delta_5_points', 0)} vs recent readings)"
@@ -92,10 +101,24 @@ def evaluate_water_alerts(
     return rows_out, chat_lines
 
 
+_GAS_DECIMALS = {"nh3": 1, "h2s": 1, "co2": 0, "ch4": 1}
+
+
 def evaluate_gas_alerts(
     latest_rows: List[Dict[str, Any]],
     settings: Settings,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Per-sensor gas verdicts across BOTH bands.
+
+    Previously only the critical band was checked, so a sensor sitting above its
+    warning level reported "OK" here while the backend's alarm table held a
+    Warning row for it.
+
+    The ``(rows_out, chat_lines)`` shape and the four row keys are unchanged:
+    ``excel_export`` reads ``toilet_id``/``sensor_id``/``normal``/``alert`` and
+    highlights on ``alert != "OK"``, and ``reporting`` consumes the chat lines.
+    ``severity`` and ``worst_severity`` are additive.
+    """
     rows_out: List[Dict[str, Any]] = []
     chat_lines: List[str] = []
     for row in latest_rows:
@@ -103,32 +126,49 @@ def evaluate_gas_alerts(
         sid = str(row.get("sensor_id") or "")
         if not did:
             continue
-        nh3, h2s, co2, ch4 = _f(row.get("nh3")), _f(row.get("h2s")), _f(row.get("co2")), _f(row.get("ch4"))
-        limits = effective_gas_thresholds(row, settings)
-        breaches: List[str] = []
-        if nh3 > limits["nh3"]:
-            breaches.append(f"NH3 {nh3:.1f} > {limits['nh3']:.0f}")
-        if h2s > limits["h2s"]:
-            breaches.append(f"H2S {h2s:.1f} > {limits['h2s']:.0f}")
-        if co2 > limits["co2"]:
-            breaches.append(f"CO2 {co2:.0f} > {limits['co2']:.0f}")
-        if ch4 > limits["ch4"]:
-            breaches.append(f"CH4 {ch4:.1f} > {limits['ch4']:.0f}")
+        severity = classify_gas_severity(row, settings)
+        bands = effective_gas_bands(row, settings)
 
-        normal_txt = (
-            "All sampled gases within configured limits"
-            if not breaches
-            else "One or more gases above threshold"
-        )
-        alert_txt = "; ".join(breaches) if breaches else "OK"
+        criticals: List[str] = []
+        warnings: List[str] = []
+        for gas in GASES:
+            level = severity[gas]
+            if level not in ("warning", "critical"):
+                continue
+            reading = _f(row.get(gas))
+            dp = _GAS_DECIMALS[gas]
+            limit = bands[gas]["critical"] if level == "critical" else bands[gas]["warning"]
+            text = f"{gas.upper()} {reading:.{dp}f} > {limit:.0f}"
+            (criticals if level == "critical" else warnings).append(text)
+
+        parts: List[str] = []
+        if criticals:
+            parts.append("CRITICAL: " + "; ".join(criticals))
+        if warnings:
+            parts.append("WARNING: " + "; ".join(warnings))
+
+        worst = severity["worst"]
+        if worst == "critical":
+            normal_txt = "One or more gases above the critical threshold"
+        elif worst == "warning":
+            normal_txt = "One or more gases above the warning threshold"
+        elif worst == "unknown":
+            normal_txt = "No gas readings available for this sensor"
+        else:
+            normal_txt = "All sampled gases within configured limits"
+
+        alert_txt = " | ".join(parts) if parts else "OK"
         rows_out.append(
             {
                 "toilet_id": did,
                 "sensor_id": sid,
                 "normal": normal_txt,
                 "alert": alert_txt,
+                "severity": severity,
+                "worst_severity": worst,
             }
         )
-        if breaches:
-            chat_lines.append(f"{did} (sensor {sid}): GAS - {alert_txt}")
+        if parts:
+            label = "GAS CRITICAL" if criticals else "GAS WARNING"
+            chat_lines.append(f"{did} (sensor {sid}): {label} - {alert_txt}")
     return rows_out, chat_lines

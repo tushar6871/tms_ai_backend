@@ -38,6 +38,15 @@ class BudgetExhausted(RuntimeError):
     """Raised when the wait required exceeds the caller's patience budget."""
 
 
+class RequestTooLarge(BudgetExhausted):
+    """Raised when one request cannot fit the per-minute ceiling at all.
+
+    Waiting cannot help: a full window still would not hold it. Rejecting it
+    immediately keeps the caller from burning the whole wait budget on a
+    request that was never going to be sent.
+    """
+
+
 def _f(value, default: float) -> float:
     try:
         return float(value)
@@ -81,6 +90,11 @@ class ModelBudget:
             self.remaining_tokens = self.limit_tokens
             self.remaining_requests = self.limit_requests
             self.reset_at = now + 60.0
+
+    def usable_ceiling(self, reserve_pct: float) -> float:
+        """The largest single request this window can ever hold."""
+        with self.lock:
+            return self.limit_tokens * (1.0 - reserve_pct)
 
     def wait_needed(self, est_tokens: float, reserve_pct: float) -> float:
         """Seconds to wait before this request fits. 0 = send now."""
@@ -139,6 +153,19 @@ class RateGovernor:
 
     def acquire(self, model: str, est_tokens: float) -> None:
         b = self.budget(model)
+        # A request bigger than the whole window never fits, so waiting for the
+        # refill would only sleep out max_wait_sec before failing anyway.
+        ceiling = b.usable_ceiling(self.reserve_pct)
+        if est_tokens > ceiling:
+            self.rejections += 1
+            _LOG.warning("rate governor rejected %s: est %d tokens over the "
+                         "%d usable of a %d/min ceiling",
+                         model, est_tokens, ceiling, b.limit_tokens)
+            raise RequestTooLarge(
+                f"{model} request needs ~{est_tokens:.0f} tokens but only "
+                f"{ceiling:.0f} of the {b.limit_tokens:.0f} tokens/min ceiling "
+                f"are usable"
+            )
         waited = 0.0
         while True:
             need = b.wait_needed(est_tokens, self.reserve_pct)
@@ -151,6 +178,9 @@ class RateGovernor:
                 return
             if waited + need > self.max_wait_sec:
                 self.rejections += 1
+                _LOG.warning("rate governor shed %s: %.0fs wait needed exceeds the "
+                             "%.0fs TMS_LLM_MAX_WAIT_SEC limit (est %d tokens)",
+                             model, waited + need, self.max_wait_sec, est_tokens)
                 raise BudgetExhausted(
                     f"{model} budget needs {need:.0f}s more than the "
                     f"{self.max_wait_sec:.0f}s wait limit"
@@ -202,6 +232,28 @@ def _estimate_tokens(body: bytes) -> tuple[float, str]:
     return text_len / 4.0 + float(payload.get("max_tokens") or 700), model
 
 
+# A 429 the SDK must not retry: the condition is a standing account state, not
+# a moment of congestion, so every retry is a full-size request spent on a
+# certain failure. One question against a spent key cost six of them.
+_PERMANENT_429 = (
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "no credits remaining",
+    "exceeded your current quota",
+    "billing_hard_limit_reached",
+)
+
+
+class _Replay(httpx.SyncByteStream):
+    """Serves an already-read body again, so a response can be re-wrapped."""
+
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def __iter__(self):
+        yield self._data
+
+
 class GovernedTransport(httpx.BaseTransport):
     """httpx transport that paces requests and learns the budget from headers."""
 
@@ -221,7 +273,37 @@ class GovernedTransport(httpx.BaseTransport):
             gov.budget(model).sync(response.headers)
         except Exception as exc:  # never let accounting break a good response
             _LOG.debug("rate header sync failed: %s", exc)
+        if response.status_code == 429:
+            response = self._mark_if_permanent(request, response)
         return response
+
+    def _mark_if_permanent(self, request: httpx.Request,
+                           response: httpx.Response) -> httpx.Response:
+        """Tell the SDK not to retry a 429 that retrying cannot clear.
+
+        ``x-should-retry: false`` is the SDK's own opt-out; without it every
+        429 - a spent balance included - is retried ``max_retries`` times, and
+        each attempt re-sends the whole prompt against the token budget.
+        """
+        try:
+            raw = b"".join(response.stream)  # type: ignore[arg-type]
+            response.close()
+            probe = httpx.Response(response.status_code, headers=response.headers,
+                                   stream=_Replay(raw), request=request)
+            probe.read()
+            permanent = any(m in probe.text.lower() for m in _PERMANENT_429)
+            headers = httpx.Headers(response.headers)
+            if permanent:
+                headers["x-should-retry"] = "false"
+                _LOG.warning("not retrying a permanent 429 for %s: %s",
+                             request.url.path,
+                             " ".join(probe.text.split())[:160])
+            return httpx.Response(response.status_code, headers=headers,
+                                  stream=_Replay(raw), request=request,
+                                  extensions=response.extensions)
+        except Exception as exc:  # a broken probe must not hide the real 429
+            _LOG.debug("429 inspection failed: %s", exc)
+            return response
 
     def close(self) -> None:
         self._inner.close()

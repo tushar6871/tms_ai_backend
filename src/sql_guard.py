@@ -79,6 +79,24 @@ def _device_time_predicate(scope: UserScope, time_col: str) -> str:
     return " OR ".join(parts)
 
 
+def _toilet_grant_predicate(scope: UserScope) -> str:
+    """OR-ed org conditions selecting the toilets this user was granted.
+
+    Reads the RAW grants, mirroring ``scope._expand_windows``, so a company grant
+    still covers a toilet that has no sensor installed yet - and an area grant
+    does not widen to the whole tenant.
+    """
+    grants = getattr(scope, "grants", None) or {}
+    parts: List[str] = []
+    for key, column in (("company", "ol2.company_id"), ("location", "ol2.id"),
+                        ("area", "a2.id"), ("toilet", "t2.id")):
+        ids = grants.get(key) or ()
+        if ids:
+            parts.append(f"{column} IN ({_id_list(ids)})")
+    # Fail closed: no grants must mean no rows, never "no filter".
+    return " OR ".join(parts) if parts else "1 = 0"
+
+
 def _scope_predicate(table: str, scope: UserScope) -> Optional[str]:
     """Return the WHERE fragment restricting ``table`` to ``scope``."""
     if table in _DEVICE_TIME_TABLES:
@@ -94,6 +112,7 @@ def _scope_predicate(table: str, scope: UserScope) -> Optional[str]:
             device_time=_device_time_predicate(scope, "in_time"),
             company_ids=_id_list(scope.company_ids),
             sensor_ids=_id_list(scope.sensor_ids),
+            toilet_grants=_toilet_grant_predicate(scope),
         )
         return f"{column} IN ({inner})"
 

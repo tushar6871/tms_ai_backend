@@ -16,7 +16,8 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from agents.agent import run_agent
-from greeting import GREETING_WORDS, HELP_WORDS, greeting_message, help_message
+from greeting import (bye_message, classify_smalltalk, greeting_message,
+                      help_message, reset_message, thanks_message)
 from logging_setup import get_logger
 
 _LOG = get_logger("graph")
@@ -31,28 +32,30 @@ class _AgentApp:
         user_role = str(state.get("user_role", "") or "")
         history = state.get("history") or []
 
-        # Bare greeting or help request: instant reply, no LLM / DB hop.
-        low = user_query.strip().lower()
-        if low in HELP_WORDS:
-            return {
+        # Bare greeting, help, thanks or reset: instant reply, no LLM / DB hop.
+        kind = classify_smalltalk(user_query)
+        if kind is not None:
+            answer = {
+                "help": help_message,
+                "greeting": greeting_message,
+                "thanks": thanks_message,
+                "bye": bye_message,
+                "reset": reset_message,
+            }[kind]()
+            out = {
                 **state,
-                "final_answer": help_message(),
-                "intent": "help",
+                "final_answer": answer,
+                "intent": kind,
                 "filters": {},
                 "confidence": 1.0,
                 "tool_calls": [],
                 "errors": [],
             }
-        if low in GREETING_WORDS:
-            return {
-                **state,
-                "final_answer": greeting_message(),
-                "intent": "greeting",
-                "filters": {},
-                "confidence": 1.0,
-                "tool_calls": [],
-                "errors": [],
-            }
+            if kind == "reset":
+                # This adapter owns no session store; the caller holds the
+                # history and is the only thing that can drop it.
+                out["clear_history"] = True
+            return out
 
         result = run_agent(
             user_query,

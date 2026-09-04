@@ -10,6 +10,8 @@ from typing import Optional
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.segment import Segment
+from rich.style import Style
 from rich.theme import Theme
 
 
@@ -29,6 +31,64 @@ _THEME = Theme(
         "markdown.strong": "bold bright_white",
     }
 )
+
+# --------------------------------------------------------------------------- #
+# Status colouring
+# --------------------------------------------------------------------------- #
+# The state of a toilet is the one thing a reader scans for, and it arrives as a
+# word in the middle of a Markdown table. Rich renders that table as a single
+# renderable, so there is no text to style before printing - the colour has to be
+# applied to the SEGMENTS it produces. Only styles change; not one character is
+# added or removed, so column widths and wrapping are exactly as before.
+_STATUS_STYLES = {
+    "critical": "bold bright_red",
+    "warning": "bold yellow",
+    "offline": "bright_red",
+    "online": "bold bright_green",
+    "ok": "green",
+    "unknown": "dim",
+}
+
+# "offline" is listed before "online" only for readability; both are anchored on
+# word boundaries, so neither can match inside the other.
+_STATUS_RE = re.compile(
+    r"(?P<critical>\bcritical(?:ly)?\b|\bin alarm\b|\bbreach(?:ed|es)?\b)"
+    r"|(?P<warning>\bwarnings?\b|\bwarn\b)"
+    r"|(?P<offline>\boffline\b|\bnot reporting\b)"
+    r"|(?P<online>\bonline\b)"
+    r"|(?P<ok>\bok\b|\bnormal\b|\bhealthy\b|\bno alerts\b)"
+    r"|(?P<unknown>\bunknown\b|\bno data\b)",
+    re.IGNORECASE,
+)
+
+
+def _recolour(segment: Segment):
+    """Re-emit one rendered segment with status words styled."""
+    text, style, control = segment.text, segment.style, segment.control
+    if control or not text.strip():
+        yield segment
+        return
+    pos = 0
+    for match in _STATUS_RE.finditer(text):
+        if match.start() > pos:
+            yield Segment(text[pos:match.start()], style, control)
+        accent = Style.parse(_STATUS_STYLES[match.lastgroup])
+        yield Segment(match.group(), (style + accent) if style else accent, control)
+        pos = match.end()
+    if pos < len(text):
+        yield Segment(text[pos:], style, control)
+
+
+class _StatusHighlight:
+    """Wraps a renderable and tints status words in whatever it renders."""
+
+    def __init__(self, renderable):
+        self._inner = renderable
+
+    def __rich_console__(self, console, options):
+        for segment in console.render(self._inner, options):
+            yield from _recolour(segment)
+
 
 def _terminal_width() -> int:
     try:
@@ -113,5 +173,5 @@ def print_tms_response(text: Optional[str], *, title: str = "TMS Assistant") -> 
         width=inner,
     )
     c.print()
-    c.print(panel)
+    c.print(_StatusHighlight(panel))
     c.print()

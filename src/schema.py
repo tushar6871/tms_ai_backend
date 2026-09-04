@@ -64,22 +64,40 @@ ID_TABLES: Dict[str, Tuple[str, str]] = {
     "org_locations": ("id", "location_ids"),
     "companies": ("id", "company_ids"),
     "users": ("company_id", "company_ids"),
-    "active_alarm": ("company_id", "company_ids"),
-    "historical_alarm": ("company_id", "company_ids"),
+    # active_alarm / historical_alarm moved to INDIRECT_TABLES below: scoping them
+    # by company_id leaked every toilet in the tenant to an area-granted user.
     "toilet_live_status": ("company_id", "company_ids"),
     "app_settings": ("tenant_id", "company_ids"),
     "user_company_assignment": ("company_id", "company_ids"),
     "user_scope_assignment": ("company_id", "company_ids"),
 }
 
+# A toilet the user may see, derived from their RAW GRANTS rather than from the
+# sensors they own. Two reasons it cannot use UserScope.toilet_ids:
+#   * that set is built only from sensor installation windows (scope.py), so a
+#     directly-granted toilet with no sensor yet is missing from it;
+#   * a company or location grant must still cover such a toilet.
+TOILET_SCOPE_SUBQUERY = (
+    "SELECT t2.id FROM toilets t2"
+    " LEFT JOIN areas a2 ON a2.id = t2.area_id"
+    " LEFT JOIN org_locations ol2 ON ol2.id = a2.location_id"
+    " WHERE {toilet_grants}"
+)
+
 # Tables with no direct tenant column, reached through a scoped sub-select.
 # table -> (column, SQL template returning the permitted values)
-# Template placeholders: {device_time} {company_ids} {sensor_ids}
+# Template placeholders: {device_time} {company_ids} {sensor_ids} {toilet_grants}
 INDIRECT_TABLES: Dict[str, Tuple[str, str]] = {
     "cleaner_master": (
         "rfid",
         "SELECT DISTINCT rfid FROM cleaner_log WHERE {device_time}",
     ),
+    # Scoped by toilet, NOT by company. active_alarm.company_id is the tenant, and
+    # UserScope.company_ids is derived from the user's sensors' company - so
+    # `company_id IN (...)` returned every toilet in the tenant to a user granted
+    # a single area. Every other table in this system is scoped precisely.
+    "active_alarm": ("toilet_id", TOILET_SCOPE_SUBQUERY),
+    "historical_alarm": ("toilet_id", TOILET_SCOPE_SUBQUERY),
     "cleaner_user_link": (
         "user_id",
         "SELECT id FROM users WHERE company_id IN ({company_ids})",
@@ -229,6 +247,11 @@ Joining sensors to the org hierarchy (sensor_master has NO company_id/location_i
     LEFT JOIN org_locations ol ON ol.id = a.location_id
     LEFT JOIN companies c      ON c.id  = ol.company_id
 Facts (gases_data, cleaner_log, toilet_feedback) join to sensors on device_id only.
+Alarms: active_alarm is CURRENT state (UNIQUE(toilet_id), one row per toilet, no
+history); historical_alarm holds cleared alarms (cleared_at, clear_reason). Both
+carry company_id + toilet_id but NO sensor_id/area_id/location_id - reach the org
+tree via toilet_id -> toilets.id -> areas -> org_locations. Prefer the
+current_alerts / alert_history tools; they scope and group these correctly.
 """
 
 

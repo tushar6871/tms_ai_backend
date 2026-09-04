@@ -115,6 +115,12 @@ _GAS_THRESHOLD_COLS = """
            COALESCE(sm.h2s_warning_ppm, aps.h2s_warning_ppm) AS effective_h2s_warning,
            COALESCE(sm.co2_warning_ppm, aps.co2_warning_ppm) AS effective_co2_warning,
            COALESCE(sm.ch4_warning_ppm, aps.ch4_warning_ppm) AS effective_ch4_warning,
+           -- Water bands come from sensor_master only, with the env default as the
+           -- floor. app_settings is deliberately NOT consulted here: its water
+           -- columns are unverified against the live schema, and a missing column
+           -- would hard-fail every status query rather than degrade.
+           COALESCE(sm.water_low_pct, %s) AS effective_water_low,
+           sm.water_critical_pct AS effective_water_critical,
 """
 
 
@@ -122,7 +128,7 @@ def _default_offline_threshold_minutes() -> int:
     return get_settings().tms_sensor_offline_minutes
 
 
-def _status_query_defaults() -> tuple[int, float, float, float, float]:
+def _status_query_defaults() -> tuple[int, float, float, float, float, float]:
     s = get_settings()
     return (
         s.tms_sensor_offline_minutes,
@@ -130,26 +136,71 @@ def _status_query_defaults() -> tuple[int, float, float, float, float]:
         s.tms_h2s_max,
         s.tms_co2_max,
         s.tms_ch4_max,
+        s.tms_water_low,
     )
 
 
 def _status_query_params(
-    defaults: tuple[int, float, float, float, float],
+    defaults: tuple[int, float, float, float, float, float],
     extra: tuple[Any, ...],
 ) -> tuple[Any, ...]:
-    offline, nh3, h2s, co2, ch4 = defaults
-    return (offline, offline, nh3, h2s, co2, ch4, *extra)
+    offline, nh3, h2s, co2, ch4, water_low = defaults
+    return (offline, offline, nh3, h2s, co2, ch4, water_low, *extra)
+
+
+def _place_sensor_clause(place: "dict | None") -> tuple[str, tuple]:
+    """Narrow the sensor dimension to a place the user named.
+
+    Relies on the org aliases (ol / ar / t) that SENSOR_THRESHOLD_JOIN already
+    puts in the FROM clause, so this costs no extra join. Filtering here rather
+    than in Python matters: the query is row-capped, so a Python filter would
+    silently drop a place's sensors that fell outside the cap.
+    """
+    if not place or not place.get("matched"):
+        return "", ()
+    clauses: list[str] = []
+    params: list[Any] = []
+    for key, column in (("company_ids", "ol.company_id"), ("location_ids", "ol.id"),
+                        ("area_ids", "ar.id"), ("toilet_ids", "t.id"),
+                        ("sensor_ids", "sm.id")):
+        ids = sorted(place.get(key) or ())
+        if ids:
+            clauses.append(f"{column} IN ({', '.join(['%s'] * len(ids))})")
+            params.extend(ids)
+    if not clauses:
+        return "", ()
+    return f" AND ({' OR '.join(clauses)}) ", tuple(params)
+
+
+def _place_cache_key(place: "dict | None"):
+    """Stable fingerprint for the query cache.
+
+    Without this a filtered result would be served to a later unfiltered
+    question (and vice versa) - a correctness bug, not a performance one.
+    """
+    if not place or not place.get("matched"):
+        return None
+    return tuple(
+        (key, tuple(sorted(place.get(key) or ())))
+        for key in ("company_ids", "location_ids", "area_ids", "toilet_ids", "sensor_ids")
+        if place.get(key)
+    )
 
 
 def _fetch_latest_from_snapshot(
     limit: int,
     scope: "UserScope | None",
-    defaults: tuple[int, float, float, float, float],
+    defaults: tuple[int, float, float, float, float, float],
+    place: "dict | None" = None,
 ) -> List[Dict[str, Any]]:
     scope_sql, scope_params = _sensor_scope_clause(scope)
+    place_sql, place_params = _place_sensor_clause(place)
     max_rows = max(1, min(limit, get_settings().tms_latest_status_max))
     sql = """
     SELECT sm.id AS sensor_id, sm.device_id, sm.name, sm.location, sm.zone, sm.ward, sm.tank_height_cm,
+           ol.id AS site_id, ol.name AS site_name,
+           ar.id AS org_area_id, ar.name AS area_name,
+           t.id AS toilet_id, t.name AS toilet_name,
            sm.active AS sensor_active,
            dlr.created_at,
            TIMESTAMPDIFF(MINUTE, dlr.created_at, NOW()) AS minutes_since_last_reading,
@@ -164,23 +215,31 @@ def _fetch_latest_from_snapshot(
     LEFT JOIN device_latest_reading dlr ON dlr.device_id = sm.device_id
     LEFT JOIN cleaner_master cm ON cm.rfid = dlr.last_clean_rfid
     WHERE sm.active = b'1'
-    """ + scope_sql + """
+    """ + scope_sql + place_sql + """
     ORDER BY dlr.created_at IS NULL, dlr.created_at DESC, sm.id ASC
     LIMIT %s
     """
-    return run_query(sql, _status_query_params(defaults, (*scope_params, max_rows)))
+    return run_query(
+        sql,
+        _status_query_params(defaults, (*scope_params, *place_params, max_rows)),
+    )
 
 
 def _fetch_latest_from_gases_data(
     limit: int,
     scope: "UserScope | None",
-    defaults: tuple[int, float, float, float, float],
+    defaults: tuple[int, float, float, float, float, float],
+    place: "dict | None" = None,
 ) -> List[Dict[str, Any]]:
     scope_sql, scope_params = _sensor_scope_clause(scope)
+    place_sql, place_params = _place_sensor_clause(place)
     gases_scope_sql, gases_scope_params = _fact_scope_clause(scope, "device_id", "created_at")
     max_rows = max(1, min(limit, get_settings().tms_latest_status_max))
     sql = """
     SELECT sm.id AS sensor_id, sm.device_id, sm.name, sm.location, sm.zone, sm.ward, sm.tank_height_cm,
+           ol.id AS site_id, ol.name AS site_name,
+           ar.id AS org_area_id, ar.name AS area_name,
+           t.id AS toilet_id, t.name AS toilet_name,
            sm.active AS sensor_active,
            gd.created_at,
            TIMESTAMPDIFF(MINUTE, gd.created_at, NOW()) AS minutes_since_last_reading,
@@ -216,11 +275,14 @@ def _fetch_latest_from_gases_data(
       WHERE g3.rfid IS NOT NULL
     ) gc ON gc.device_id = sm.device_id
     LEFT JOIN (
-      SELECT t.device_id,
-             t.rfid AS cleaner_rfid,
-             t.in_time AS cleaner_last_in_time,
-             t.out_time AS cleaner_last_out_time,
-             t.total_minutes AS cleaner_last_minutes,
+      -- Alias is `cl_latest`, not `t`: the outer query now joins `toilets t` for
+      -- the site/area/toilet names, and two `t` aliases in one statement is at
+      -- best confusing and at worst a "Not unique table/alias" error.
+      SELECT cl_latest.device_id,
+             cl_latest.rfid AS cleaner_rfid,
+             cl_latest.in_time AS cleaner_last_in_time,
+             cl_latest.out_time AS cleaner_last_out_time,
+             cl_latest.total_minutes AS cleaner_last_minutes,
              cm.first_name AS cleaner_first_name,
              cm.last_name AS cleaner_last_name
       FROM (
@@ -233,12 +295,12 @@ def _fetch_latest_from_gases_data(
     """ + gases_scope_sql + """
         ) d
         JOIN cleaner_log cl ON cl.rfid = d.rfid
-      ) t
-      LEFT JOIN cleaner_master cm ON cm.rfid = t.rfid
-      WHERE t.rn = 1
+      ) cl_latest
+      LEFT JOIN cleaner_master cm ON cm.rfid = cl_latest.rfid
+      WHERE cl_latest.rn = 1
     ) cd ON cd.device_id = sm.device_id
     WHERE sm.active = b'1'
-    """ + scope_sql + """
+    """ + scope_sql + place_sql + """
     ORDER BY gd.created_at IS NULL, gd.created_at DESC, sm.id ASC
     LIMIT %s
     """
@@ -249,6 +311,7 @@ def _fetch_latest_from_gases_data(
             *gases_scope_params,
             *gases_scope_params,
             *scope_params,
+            *place_params,
             max_rows,
         ),
     )
@@ -258,14 +321,19 @@ def _fetch_latest_from_gases_data(
 def _fetch_latest_sensor_status(
     limit: int,
     scope: "UserScope | None",
-    defaults: tuple[int, float, float, float, float],
+    defaults: tuple[int, float, float, float, float, float],
+    place: "dict | None" = None,
 ) -> List[Dict[str, Any]]:
     if has_device_latest_reading_table():
-        return _fetch_latest_from_snapshot(limit, scope, defaults)
-    return _fetch_latest_from_gases_data(limit, scope, defaults)
+        return _fetch_latest_from_snapshot(limit, scope, defaults, place)
+    return _fetch_latest_from_gases_data(limit, scope, defaults, place)
 
 
-def get_latest_sensor_status(limit: int = 20, scope: "UserScope | None" = None) -> List[Dict[str, Any]]:
+def get_latest_sensor_status(
+    limit: int = 20,
+    scope: "UserScope | None" = None,
+    place: "dict | None" = None,
+) -> List[Dict[str, Any]]:
     settings = get_settings()
     scoped = scope
     defaults = _status_query_defaults()
@@ -275,10 +343,13 @@ def get_latest_sensor_status(limit: int = 20, scope: "UserScope | None" = None) 
     scope_key = (
         "*" if scoped is None or scoped.unrestricted else tuple(sorted(scoped.sensor_ids))
     )
+    # v4: the key now carries the place filter. Without it, a filtered result
+    # would be served to a later unfiltered question.
     return cache_get_or_set(
-        ("latest_status_v3", use_snapshot, scope_key, max_rows, defaults),
+        ("latest_status_v4", use_snapshot, scope_key, max_rows, defaults,
+         _place_cache_key(place)),
         ttl,
-        lambda: _fetch_latest_sensor_status(max_rows, scoped, defaults),
+        lambda: _fetch_latest_sensor_status(max_rows, scoped, defaults, place),
     )
 
 
@@ -478,7 +549,15 @@ def get_cleaner_roster(scope: "UserScope | None" = None) -> List[Dict[str, Any]]
            cm.rfid,
            COUNT(cl.id) AS total_check_ins,
            MAX(cl.in_time) AS last_seen,
-           COALESCE(SUM(cl.total_minutes), 0) AS total_minutes
+           -- Rows whose out_time precedes in_time carry a negative duration and
+           -- were being summed as if real, producing totals like "-27 minutes"
+           -- reported to the user as fact. They are excluded from the total and
+           -- counted separately so the answer can say the data is broken instead
+           -- of quoting an impossible number.
+           COALESCE(SUM(CASE WHEN cl.total_minutes >= 0
+                             THEN cl.total_minutes ELSE 0 END), 0) AS total_minutes,
+           COALESCE(SUM(CASE WHEN cl.total_minutes < 0
+                             THEN 1 ELSE 0 END), 0) AS suspect_duration_rows
     FROM cleaner_master cm
     LEFT JOIN cleaner_log cl ON cl.rfid = cm.rfid
     """ + scope_sql + """

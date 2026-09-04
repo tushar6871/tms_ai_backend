@@ -18,7 +18,8 @@ from langchain_core.tools import StructuredTool
 
 from config import ADMIN_ROLES, get_settings
 from alerts import evaluate_gas_alerts, evaluate_water_alerts
-from catalog import resolve_entity as catalog_resolve_entity, scope_overview
+from catalog import (resolve_entity as catalog_resolve_entity,
+                     resolve_place as catalog_resolve_place, scope_overview)
 from reference import compare as reference_compare, lookup as reference_lookup
 from scope import resolve_scope, shared_device_ids
 from sql_guard import SqlNotAllowed, guard_sql
@@ -33,6 +34,12 @@ from agents.reporting import (
     single_page_tms_report,
     whole_tms_summary_markdown,
     worker_daily_report,
+)
+from tools.alarm_tools import (
+    get_active_alarms,
+    get_alarm_history,
+    summarize_active_alarms,
+    summarize_alarm_history,
 )
 from tools.db_tools import (
     get_cleaner_daily_report,
@@ -67,7 +74,10 @@ def _out(obj: Any) -> str:
 
 
 def _today() -> str:
-    return str(date.today())
+    """The database's today - see db.db_today for why not the app's."""
+    from db import db_today
+
+    return db_today()
 
 
 def build_tools(user_id: int, user_role: str) -> List[StructuredTool]:
@@ -88,14 +98,107 @@ def build_tools(user_id: int, user_role: str) -> List[StructuredTool]:
     settings = get_settings()
 
     # ----------------------------- curated tools ----------------------------- #
-    def latest_sensor_status(limit: int = 0, include_limits: bool = False) -> str:
+    def _place_scope_block(place_term: str, place: dict | None,
+                           shown: int, total: int | None) -> dict:
+        """What the answer must say about which sensors these numbers cover."""
+        block: dict = {"sensors_here": shown, "sensors_in_your_access": total,
+                       "filtered": bool(place and place.get("matched"))}
+        if place_term:
+            block["place_requested"] = place_term
+        if place and place.get("matched"):
+            block["place_matched"] = {"kind": place.get("kind"),
+                                      "name": place.get("name"),
+                                      "score": place.get("score")}
+            if place.get("alternatives"):
+                block["alternatives"] = place["alternatives"]
+        return block
+
+    def _unmatched_place(place_term: str, place: dict) -> str:
+        """Refuse rather than silently widening back to the whole tenant."""
+        return _out({
+            "place_requested": place_term,
+            "matched": False,
+            "candidates": place.get("candidates") or [],
+            "reason": place.get("reason"),
+            "instruction": (
+                "This name matched nothing in the user's access. Do NOT fall back "
+                "to company-wide numbers as if they were for this place. Say the "
+                "name was not found, and offer the closest names in candidates."
+            ),
+        })
+
+    def latest_sensor_status(place: str = "", include_limits: bool = False,
+                             limit: int = 0) -> str:
         """One compact row per sensor: identity, provisioned flag,
-        connectivity_status (online/offline), minutes since last reading, and the
-        latest readings. Also returns provisioned_count / online_count. Set
-        include_limits=True when you need the per-sensor alarm thresholds."""
+        connectivity_status (online/offline), minutes since last reading, the
+        latest readings, and a computed per-gas `severity`. Also returns
+        provisioned_count / online_count / warning_count / critical_count and a
+        `scope` block saying how many sensors these counts cover.
+
+        place: the site, area or toilet the user named, in their own words
+        ("kumbha office"). Fuzzy-matched against their access. ALWAYS pass it when
+        the user names a place - the counts are otherwise for their entire access
+        and will not answer the question they asked.
+
+        Do NOT use `limit` to narrow to a place or a subset you care about: it
+        truncates by recency and hands you an arbitrary sample. Set
+        include_limits=True only when the user asks for the numeric thresholds."""
+        place_info = catalog_resolve_place(place, user_scope) if place.strip() else None
+        if place_info is not None and not place_info.get("matched"):
+            return _unmatched_place(place, place_info)
         row_limit = limit if limit > 0 else settings.tms_latest_status_max
-        rows = get_latest_sensor_status(limit=row_limit, scope=user_scope)
-        return _out(summarize_sensor_status(rows, include_limits=include_limits))
+        rows = get_latest_sensor_status(limit=row_limit, scope=user_scope,
+                                        place=place_info)
+        payload = summarize_sensor_status(rows, include_limits=include_limits)
+        total = None if user_scope.unrestricted else len(user_scope.sensor_ids)
+        payload["scope"] = _place_scope_block(place, place_info, len(rows), total)
+        return _out(payload)
+
+    def current_alerts(place: str = "", severity: str = "", limit: int = 50) -> str:
+        """Alarms that are OPEN RIGHT NOW, from the backend's own alarm table.
+
+        USE THIS for "any alerts?", "what is in alarm", "which toilets are in
+        warning/critical state", "which need attention", "unacknowledged alarms".
+        This is the authoritative answer to "is it in warning" - do not derive it
+        by comparing readings to thresholds yourself, and note that a reading
+        below the critical limit does not mean there is no open alarm.
+
+        Each alert carries the toilet name, site/zone, alarm_type, severity
+        (CRITICAL/WARNING), a cleaned-up message, when it triggered, how long it
+        has been open, and whether it has been acknowledged.
+
+        place: the site/area/toilet the user named, in their own words.
+        severity: optional "CRITICAL" or "WARNING" filter.
+
+        This table is CURRENT STATE - at most one row per toilet, no history. For
+        "alerts in the last two weeks" or any date range, use alert_history."""
+        place_info = catalog_resolve_place(place, user_scope) if place.strip() else None
+        if place_info is not None and not place_info.get("matched"):
+            return _unmatched_place(place, place_info)
+        rows = get_active_alarms(scope=user_scope, place=place_info,
+                                 severity=severity, limit=limit)
+        block = _place_scope_block(place, place_info, len(rows), None)
+        return _out(summarize_active_alarms(rows, block))
+
+    def alert_history(days_back: int = 14, place: str = "", severity: str = "",
+                      limit: int = 100) -> str:
+        """Alarms raised over the last N days: cleared ones plus any still open.
+
+        THIS is the tool for "alerts in the last 2 weeks", "alarms last month",
+        "warning history", "how often does this toilet alarm". NEVER answer a
+        date-range alert question from sensor_master installation dates, from
+        last-updated timestamps, or from gases_data - none of those are alarms.
+
+        Returns per-alarm rows (toilet, type, severity, triggered_at, cleared_at,
+        clear_reason, duration_minutes, state=open|cleared) plus counts by
+        severity, type and toilet, and the window actually covered."""
+        place_info = catalog_resolve_place(place, user_scope) if place.strip() else None
+        if place_info is not None and not place_info.get("matched"):
+            return _unmatched_place(place, place_info)
+        rows = get_alarm_history(scope=user_scope, days_back=days_back,
+                                 place=place_info, severity=severity, limit=limit)
+        block = _place_scope_block(place, place_info, len(rows), None)
+        return _out(summarize_alarm_history(rows, days_back, block))
 
     def water_trend(device_id: str, points: int = 120) -> str:
         """Water-level history for one device_id."""
@@ -129,7 +232,19 @@ def build_tools(user_id: int, user_role: str) -> List[StructuredTool]:
     def list_cleaners() -> str:
         """Cleaner roster with RFID, check-in counts and last_seen. Use for roster
         questions (not date-specific). Includes cleaners with zero check-ins."""
-        return _out(get_cleaner_roster(scope=user_scope))
+        rows = get_cleaner_roster(scope=user_scope)
+        payload = {"cleaner_count": len(rows), "cleaners": rows}
+        suspect = sum(int(r.get("suspect_duration_rows") or 0) for r in rows)
+        if suspect:
+            payload["suspect_duration_rows"] = suspect
+            payload["note"] = (
+                f"{suspect} cleaner_log row(s) have a negative duration "
+                "(out_time before in_time) and are EXCLUDED from total_minutes. "
+                "Those totals are therefore understated. Say the affected rows "
+                "have bad timestamps rather than reporting a negative or "
+                "silently-wrong duration."
+            )
+        return _out(payload)
 
     def data_entry_rate() -> str:
         """Per-device data ingestion rate: avg/min/max seconds between readings."""
@@ -226,9 +341,20 @@ def build_tools(user_id: int, user_role: str) -> List[StructuredTool]:
 
     # ------------------------ resolution / discovery ------------------------ #
     def resolve_name(term: str, kinds: str = "") -> str:
-        """Resolve a place/toilet/sensor/device name the user mentioned into real
-        entities in their access. Pass their exact words (incl. MAC addresses).
-        Leave kinds empty unless certain. Empty matches = genuinely not in scope."""
+        """Look up a place/toilet/sensor/device name the user mentioned and get
+        its real ids. Pass their exact words (incl. MAC addresses). Leave kinds
+        empty unless certain. Empty matches = genuinely not in scope.
+
+        THIS IS A LOOKUP STEP, NOT AN ANSWER. The moment it returns, continue and
+        answer the question that was pending, passing what it found to the data
+        tools. Replying with what resolve_name found - "there is a location named
+        X under Y" - and stopping is a failed turn. The ids it returns
+        (company_id, location_id, area_id, toilet_id, sensor_id) are for tool
+        arguments only: never show an id or a company name to the user.
+
+        To filter data BY a place, you usually do not need this at all - pass the
+        user's words straight to the `place` argument of latest_sensor_status,
+        current_alerts or alert_history."""
         kind_list = [k.strip() for k in kinds.split(",") if k.strip()] or None
         return _out(catalog_resolve_entity(term, user_scope, kinds=kind_list))
 
@@ -301,6 +427,8 @@ def build_tools(user_id: int, user_role: str) -> List[StructuredTool]:
         StructuredTool.from_function(resolve_name),
         StructuredTool.from_function(my_access),
         StructuredTool.from_function(latest_sensor_status),
+        StructuredTool.from_function(current_alerts),
+        StructuredTool.from_function(alert_history),
         StructuredTool.from_function(water_trend),
         StructuredTool.from_function(gas_series),
         StructuredTool.from_function(gases_by_date),
