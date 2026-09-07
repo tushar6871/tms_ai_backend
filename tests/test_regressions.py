@@ -659,32 +659,80 @@ class Bug37SplitSessionsAcrossWorkers(unittest.TestCase):
         self.assertEqual(degraded_conditions(workers=2, sessions_shared=True), [])
         self.assertEqual(degraded_conditions(workers=1, sessions_shared=False), [])
 
+    @staticmethod
+    def _reset_stateless(api, *, last_warn: float = 0.0) -> None:
+        """Put the module counters back to a known state between tests."""
+        api._STATELESS_COUNT = 0
+        api._STATELESS_LAST_WARN = last_warn
+
     def test_a_request_without_a_session_id_is_not_silent(self):
         """No session_id means no memory at all - history() and append() no-op."""
         import api
 
-        api._NO_SESSION_WARNED = False
+        self._reset_stateless(api)
         with self.assertLogs("tms_agent.api", level="WARNING") as caught:
-            api._warn_if_stateless("", "rid-1")
+            self.assertTrue(api._note_stateless("", "rid-1", "/tmschat"))
         self.assertIn("conversation memory is DISABLED", "".join(caught.output))
 
-    def test_the_stateless_warning_does_not_repeat(self):
+    def test_the_stateless_warning_repeats_after_the_interval(self):
+        """It used to warn once per PROCESS, so production never saw it again.
+
+        124 of 218 logged requests arrived with no session id and not one of them
+        produced a warning: the flag had been spent on the first, long before
+        anyone looked. Rate limited, not one-shot.
+        """
         import api
 
-        api._NO_SESSION_WARNED = False
+        self._reset_stateless(api)
         with self.assertLogs("tms_agent.api", level="WARNING"):
-            api._warn_if_stateless("", "rid-1")
-        with self.assertRaises(AssertionError):   # nothing logged the second time
+            api._note_stateless("", "rid-1", "/tmschat")
+
+        # Immediately after, the warning is suppressed but still counted.
+        with self.assertRaises(AssertionError):
             with self.assertLogs("tms_agent.api", level="WARNING"):
-                api._warn_if_stateless("", "rid-2")
+                api._note_stateless("", "rid-2", "/tmschat")
+
+        # Once the interval has passed it warns again, quoting the running total.
+        api._STATELESS_LAST_WARN = (
+            time.monotonic() - api.STATELESS_WARN_INTERVAL_SEC - 1
+        )
+        with self.assertLogs("tms_agent.api", level="WARNING") as caught:
+            api._note_stateless("", "rid-3", "/tmschat")
+        self.assertIn("3 such requests", "".join(caught.output))
+
+    def test_every_stateless_request_is_counted_for_health(self):
+        """The count is what /health exposes; suppressed warnings still count."""
+        import api
+
+        self._reset_stateless(api, last_warn=time.monotonic())  # suppress logging
+        for i in range(5):
+            api._note_stateless("", f"rid-{i}", "/tmschat/stream")
+        self.assertEqual(api.stateless_stats()["requests_without_session_id"], 5)
 
     def test_a_request_with_a_session_id_logs_nothing(self):
         import api
 
-        api._NO_SESSION_WARNED = False
+        self._reset_stateless(api)
         with self.assertRaises(AssertionError):
             with self.assertLogs("tms_agent.api", level="WARNING"):
-                api._warn_if_stateless("abc", "rid-3")
+                self.assertFalse(api._note_stateless("abc", "rid-3", "/tmschat"))
+        self.assertEqual(api.stateless_stats()["requests_without_session_id"], 0)
+
+    def test_strict_mode_refuses_a_request_with_no_session_id(self):
+        """Opt-in: turn the silent degradation into an integration error."""
+        import api
+
+        app = api.create_app()
+        with app.test_request_context():
+            self.assertIsNone(api._session_required_response("", "rid-1"))  # off
+
+            with patch.object(api, "REQUIRE_SESSION_ID", True):
+                self.assertIsNone(api._session_required_response("abc", "rid-2"))
+                refused = api._session_required_response("", "rid-3")
+                self.assertIsNotNone(refused)
+                body, status = refused
+                self.assertEqual(status, 400)
+                self.assertEqual(body.get_json()["error"], "session_id_required")
 
 
 # --------------------------------------------------------------- BUG-38 ----

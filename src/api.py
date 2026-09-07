@@ -2,7 +2,8 @@
 
 Endpoints
 ---------
-GET  /health             -> liveness probe
+GET  /health             -> liveness probe (always ok:true while serving)
+GET  /health/ready       -> readiness; 503 while running degraded
 POST /tmschat            -> run a single query through the agent
 POST /tmschat/authorize  -> validate company_id for the caller
 POST /tmschat/reset      -> clear the caller's own session memory
@@ -16,6 +17,13 @@ Caller context comes from headers set by the TMS frontend:
 
 Conversation memory lives in Redis when REDIS_URL is set, otherwise in-process.
 Only the Redis backend is safe with more than one gunicorn worker.
+
+A request that carries no `session_id` is answered with memory switched OFF: the
+store cannot key it, so nothing is read and nothing is written. That is a silent
+degradation by construction, and it is indistinguishable from a working
+integration whose assistant simply forgets everything - so every answer reports
+`memory: "enabled"|"disabled"`, the running count of stateless requests is on
+/health, and TMS_REQUIRE_SESSION_ID=1 turns it into a 400 instead.
 
 SECURITY NOTE
 -------------
@@ -96,26 +104,81 @@ def degraded_conditions(workers: int, sessions_shared: bool) -> List[str]:
     return out
 
 
-_NO_SESSION_WARNED = False
+# Seconds between "no session_id" warnings. This used to be a once-per-process
+# flag, so the second and every later occurrence was silent: 124 of 218 logged
+# requests arrived without a session id and not one of them produced a warning.
+STATELESS_WARN_INTERVAL_SEC = _int_env("TMS_STATELESS_WARN_INTERVAL_SEC", 60, 1, 3600)
+
+# Opt-in strict mode: refuse a request that carries no session_id rather than
+# answering it without memory. OFF by default - switching it on is a breaking
+# change for any caller that never sends one.
+REQUIRE_SESSION_ID = os.getenv("TMS_REQUIRE_SESSION_ID", "0").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+
+_STATELESS_LOCK = Lock()
+_STATELESS_COUNT = 0
+_STATELESS_LAST_WARN = 0.0
 
 
-def _warn_if_stateless(session_id: str, rid: str) -> None:
-    """A request with no session_id gets no memory - say so, once.
+def _note_stateless(session_id: str, rid: str, endpoint: str) -> bool:
+    """Record a request that gets no conversation memory. True when memory is off.
 
     history() returns [] and append() is a no-op when session_id is empty, both
     silently. A frontend that never sends one therefore looks exactly like a
     working integration whose assistant simply cannot remember anything, which
     is how "it keeps asking me which location" reached us as a model complaint.
+
+    Warnings are rate limited rather than emitted once per process, and the
+    running count is exposed on /health, because a single startup-time log line
+    is not where anyone looks when users report that the bot forgets everything.
     """
-    global _NO_SESSION_WARNED
-    if session_id or _NO_SESSION_WARNED:
-        return
-    _NO_SESSION_WARNED = True
-    _LOG.warning(
-        "request rid=%s carried no session_id: conversation memory is DISABLED "
-        "for it. Follow-up questions cannot resolve 'this'/'those'/'what about "
-        "the others'. Send a stable session_id per conversation.", rid,
-    )
+    if session_id:
+        return False
+
+    global _STATELESS_COUNT, _STATELESS_LAST_WARN
+    now = time.monotonic()
+    with _STATELESS_LOCK:
+        _STATELESS_COUNT += 1
+        count = _STATELESS_COUNT
+        due = now - _STATELESS_LAST_WARN >= STATELESS_WARN_INTERVAL_SEC
+        if due:
+            _STATELESS_LAST_WARN = now
+    if due:
+        _LOG.warning(
+            "request rid=%s to %s carried no session_id: conversation memory is "
+            "DISABLED for it (%d such requests so far). Follow-up questions cannot "
+            "resolve 'this'/'those'/'what about the others'. Send a stable "
+            "session_id per conversation.", rid, endpoint, count,
+        )
+    return True
+
+
+def stateless_stats() -> dict:
+    """How much traffic is being answered with memory switched off."""
+    with _STATELESS_LOCK:
+        return {"requests_without_session_id": _STATELESS_COUNT,
+                "require_session_id": REQUIRE_SESSION_ID}
+
+
+# The response body carries this so the frontend can see the problem in DevTools
+# without anyone reading a server log.
+_NO_MEMORY_WARNING = (
+    "no session_id was sent, so this answer was produced without conversation "
+    "memory: follow-up questions cannot refer back to it"
+)
+
+
+def _session_required_response(session_id: str, rid: str):
+    """400 in strict mode when no session_id was sent; otherwise None."""
+    if session_id or not REQUIRE_SESSION_ID:
+        return None
+    return jsonify({
+        "error": "session_id_required",
+        "message": "A 'session_id' is required so the assistant can follow the "
+                   "conversation. Send one stable id per conversation.",
+        "request_id": rid,
+    }), 400
 
 
 DEGRADED: List[str] = degraded_conditions(
@@ -258,7 +321,24 @@ def create_app() -> Flask:
         # still serves traffic becomes visible.
         return jsonify({"ok": True, "service": "tms-agent-api",
                         "sessions": SESSIONS.stats(),
+                        "memory": stateless_stats(),
                         "degraded": DEGRADED})
+
+    @app.get("/health/ready")
+    def ready():
+        """Readiness, as opposed to the liveness /health reports.
+
+        /health must keep saying ok:true - restarting the process does not fix a
+        configuration fault, it just brings the same one back. But a monitor that
+        only checks ok never sees `degraded`, which is how a split session store
+        stayed in production while users reported that the assistant kept asking
+        which location they meant. This endpoint fails on that condition.
+        """
+        healthy = not DEGRADED
+        return jsonify({"ok": healthy, "service": "tms-agent-api",
+                        "sessions": SESSIONS.stats(),
+                        "memory": stateless_stats(),
+                        "degraded": DEGRADED}), (200 if healthy else 503)
 
     @app.post("/tmschat")
     def chat():
@@ -290,6 +370,9 @@ def create_app() -> Flask:
             }), 429
 
         session_id = str(payload.get("session_id") or "").strip()[:200]
+        missing_session = _session_required_response(session_id, rid)
+        if missing_session is not None:
+            return missing_session
         company_id = _parse_company_id(payload)
 
         denied = _company_auth_response(user_id, company_id, user_role)
@@ -303,8 +386,12 @@ def create_app() -> Flask:
         if kind is not None:
             _LOG.info("chat rid=%s user_id=%s role=%s intent=%s",
                       rid, user_id, user_role, kind)
+            # Smalltalk needs no history, so this reports the session state
+            # without counting the request as one that lost context.
             payload = {"intent": kind, "confidence": 1.0, "tool_calls": [],
-                       "session_id": session_id or None, "request_id": rid}
+                       "session_id": session_id or None,
+                       "memory": "enabled" if session_id else "disabled",
+                       "request_id": rid}
             if kind == "reset":
                 cleared = bool(session_id) and SESSIONS.reset(user_id, session_id)
                 payload["answer"] = reset_message(cleared)
@@ -319,7 +406,7 @@ def create_app() -> Flask:
             return jsonify(payload)
 
         # History is fetched for THIS user only; a session id alone grants nothing.
-        _warn_if_stateless(session_id, rid)
+        stateless = _note_stateless(session_id, rid, "/tmschat")
         history = SESSIONS.history(user_id, session_id)
 
         start = time.perf_counter()
@@ -353,6 +440,8 @@ def create_app() -> Flask:
             "errors": result.get("errors") or [],
             "elapsed_ms": round(elapsed_ms, 1),
             "session_id": session_id or None,
+            "memory": "disabled" if stateless else "enabled",
+            "warnings": [_NO_MEMORY_WARNING] if stateless else [],
             "request_id": rid,
         })
 
@@ -389,25 +478,37 @@ def create_app() -> Flask:
                             "request_id": rid}), 429
 
         session_id = str(payload.get("session_id") or "").strip()[:200]
+        missing_session = _session_required_response(session_id, rid)
+        if missing_session is not None:
+            return missing_session
         denied = _company_auth_response(user_id, _parse_company_id(payload), user_role)
         if denied is not None:
             return denied
 
         # Everything below runs after the request context closes, so capture the
         # values now rather than touching `request`/`g` inside the generator.
+        #
+        # Smalltalk is resolved first because a reset must take effect even if the
+        # client disconnects before reading the stream - and because a greeting
+        # neither reads nor writes history, so it must not be counted as a request
+        # that lost its context. /tmschat short-circuits before its own check for
+        # exactly that reason; counting differently here would make the two
+        # endpoints disagree about the same number.
+        smalltalk = classify_smalltalk(query)
+        smalltalk_cleared = False
+        if smalltalk == "reset":
+            smalltalk_cleared = bool(session_id) and SESSIONS.reset(user_id, session_id)
+
+        # This endpoint carried 88 of the 124 logged stateless requests while the
+        # stateless check lived only on /tmschat, which is why nothing warned.
+        stateless = smalltalk is None and _note_stateless(
+            session_id, rid, "/tmschat/stream"
+        )
         history = SESSIONS.history(user_id, session_id)
         started = time.perf_counter()
 
         def _sse(event: str, data: dict) -> str:
             return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
-
-        # Resolved before the generator: `generate` runs after the request context
-        # closes, and a reset must take effect even if the client disconnects
-        # before reading the stream.
-        smalltalk = classify_smalltalk(query)
-        smalltalk_cleared = False
-        if smalltalk == "reset":
-            smalltalk_cleared = bool(session_id) and SESSIONS.reset(user_id, session_id)
 
         def generate():
             if smalltalk is not None:
@@ -423,6 +524,7 @@ def create_app() -> Flask:
                         "bye": bye_message,
                     }[smalltalk](), "intent": smalltalk,
                         "confidence": 1.0, "tool_calls": []}
+                data["memory"] = "enabled" if session_id else "disabled"
                 yield _sse("answer", data)
                 yield _sse("done", {"request_id": rid})
                 return
@@ -435,6 +537,9 @@ def create_app() -> Flask:
                                                     user_role=user_role, history=history):
                     if event == "answer":
                         final_answer = data.get("answer")
+                        data["memory"] = "disabled" if stateless else "enabled"
+                        if stateless:
+                            data.setdefault("warnings", []).append(_NO_MEMORY_WARNING)
                     data.setdefault("request_id", rid)
                     yield _sse(event, data)
             except Exception as exc:
@@ -449,7 +554,8 @@ def create_app() -> Flask:
             _LOG.info("stream rid=%s user_id=%s session=%s ms=%.0f",
                       rid, user_id, session_id or "-", elapsed)
             yield _sse("done", {"request_id": rid, "elapsed_ms": round(elapsed, 1),
-                                "session_id": session_id or None})
+                                "session_id": session_id or None,
+                                "memory": "disabled" if stateless else "enabled"})
 
         return Response(
             generate(),

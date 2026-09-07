@@ -13,6 +13,7 @@ Source of truth: [src/api.py](src/api.py).
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | liveness probe |
+| `GET` | `/health/ready` | readiness — `503` while the service is misconfigured (e.g. session memory split across workers) |
 | `POST` | `/tmschat` | ask a question, get the full answer in one response |
 | `POST` | `/tmschat/stream` | same, but streams progress events (SSE) |
 | `POST` | `/tmschat/authorize` | pre-flight check that this user may use company X |
@@ -51,7 +52,26 @@ Source of truth: [src/api.py](src/api.py).
 |---|---|---|---|
 | `query` | string | yes | The user's question. `message` is accepted as an alias. Max `TMS_MAX_QUERY_CHARS` (default 8000) → `413` if longer. |
 | `company_id` | int | yes when company auth is on | Tenant the user is currently viewing. Must match the user's company in the DB, unless they are a platform admin. |
-| `session_id` | string | recommended | Your conversation id. Max 200 chars. Omit it and each message is answered with no memory of the previous one. |
+| `session_id` | string | **effectively required** | Your conversation id. Max 200 chars. Omit it and each message is answered with **no memory of the previous one** — see below. |
+
+> ### `session_id` is what makes it a conversation
+>
+> Conversation memory is keyed on **`(X-User-Id, session_id)`**. If `session_id` is missing, the
+> server reads no history and stores none — silently, with a 200 and a perfectly good answer. The
+> bot then asks "which location?" on every turn, because from its side every message really is the
+> first one.
+>
+> - Generate **one id per conversation**, not per message. A UUID minted when the chat opens.
+> - Send it on **every** message, to `/tmschat` **and** `/tmschat/stream`.
+> - Send the **same `X-User-Id`** every time. Both halves of the key must be stable.
+> - On "New chat" / "Clear": call `POST /tmschat/reset`, then mint a new id.
+>
+> **How to check you got it right:** every reply carries `memory: "enabled" | "disabled"`.
+> If you ever see `"disabled"` on a real question, memory is off for that message and the
+> `warnings` array says so. The server also counts these — `GET /health` → `memory`.
+>
+> Setting `TMS_REQUIRE_SESSION_ID=1` server-side turns the omission into `400 session_id_required`
+> instead of a silently memoryless answer. Worth enabling once the frontend reliably sends one.
 
 The whole body is capped at `TMS_MAX_REQUEST_BYTES` (default 64 KB) → `413`.
 
@@ -85,6 +105,8 @@ The whole body is capped at `TMS_MAX_REQUEST_BYTES` (default 64 KB) → `413`.
 | `errors` | string[] | Non-fatal notes. Usually empty. |
 | `elapsed_ms` | number | Server-side time. |
 | `session_id` | string \| null | Echo of what you sent. |
+| `memory` | `"enabled"` \| `"disabled"` | Whether this answer had conversation history behind it. `"disabled"` means no `session_id` was sent — follow-ups will not resolve "this"/"those". Treat it as an integration bug on your side. |
+| `warnings` | string[] | Non-fatal integration notes, e.g. the missing `session_id`. Usually empty. |
 | `request_id` | string | Show it in the error UI so support can grep the logs. |
 
 Greetings and help (`hi`, `help`, `?`, `what can you do`) short-circuit and return instantly with
